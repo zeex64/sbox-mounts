@@ -1,0 +1,40 @@
+// Shared helpers for Call of Duty (IW Engine / Treyarch T6) Slang surface shaders.
+#ifndef IW_COMMON_SLANGH
+#define IW_COMMON_SLANGH
+
+// Reconstructs tangent-space normal from T6 BC5 (RG) or DXT5-AG swizzled normal maps.
+// CoD normal maps use +Y up; Source 2 tangent frame uses +Y down, so Y is negated.
+float3 IwUnpackNormal( float4 sampled, float dxt5Swizzle, float strength )
+{
+	float2 xy = dxt5Swizzle > 0.5 ? float2( sampled.a, sampled.g ) : sampled.rg;
+	xy = ( xy * 2.0 - 1.0 ) * float2( 1.0, -1.0 ) * strength;
+	float z = sqrt( saturate( 1.0 - dot( xy, xy ) ) );
+	return normalize( float3( xy, z ) );
+}
+
+// Converts CoD T6 Specular (RGB = spec color, A = gloss [0..1]) into PBR Roughness & Metalness.
+void IwSpecGlossToPbr( float4 specSample, float hasSpec, inout float3 albedo, out float roughness, out float metalness )
+{
+	if ( hasSpec < 0.5 )
+	{
+		roughness = 0.78;
+		metalness = 0.0;
+		return;
+	}
+
+	float gloss = saturate( specSample.a );
+	float specMax = max( specSample.r, max( specSample.g, specSample.b ) );
+	float specMin = min( specSample.r, min( specSample.g, specSample.b ) );
+	float chroma = specMax - specMin;
+
+	roughness = clamp( 1.0 - gloss * 0.85, 0.14, 0.96 );
+
+	float lumDiff = specMax - dot( albedo, float3( 0.2126, 0.7152, 0.0722 ) );
+	metalness = saturate( ( specMax - 0.35 ) * 1.4 + chroma * 0.8 + max( 0.0, lumDiff ) * 0.35 );
+	if ( metalness > 0.2 )
+	{
+		albedo = lerp( albedo, max( albedo, specSample.rgb ), metalness * 0.65 );
+	}
+}
+
+#endif
