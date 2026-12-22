@@ -170,6 +170,7 @@ internal sealed class EbxInstance
 /// <summary>Parser for Frostbite RIFF EBX/EBXS reflection-based binary documents.</summary>
 internal sealed class EbxDocument
 {
+	const uint Ebx1Magic = 0x0FB2D1CE;
 	const uint Riff = 0x46464952;
 	const uint EbxForm = 0x45425800;
 	const uint EbxsForm = 0x45425853;
@@ -260,6 +261,9 @@ internal sealed class EbxDocument
 	/// <summary>Fast header-only extraction of FileGuid and root instance ClassGuid (no full EBX parse).</summary>
 	public static EbxImportRef ReadRootIdentity( ReadOnlySpan<byte> bytes )
 	{
+		if ( bytes.Length >= 0x40 && System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.Slice( 0, 4 ) ) == Ebx1Magic )
+			return ReadRootIdentityEbx1( bytes );
+
 		var reader = new BinaryReaderEx( bytes );
 		var chunks = ReadChunks( ref reader );
 		var data = FindChunk( chunks, Ebxd ) ?? throw new InvalidDataException( "Missing EBXD." );
@@ -287,6 +291,9 @@ internal sealed class EbxDocument
 	/// <summary>Fast header-only extraction of FileGuid and root type name (for rapid indexing).</summary>
 	public static (Guid FileGuid, string RootType) ReadHeaderSummary( ReadOnlySpan<byte> bytes )
 	{
+		if ( bytes.Length >= 0x40 && System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.Slice( 0, 4 ) ) == Ebx1Magic )
+			return ReadHeaderSummaryEbx1( bytes );
+
 		var reader = new BinaryReaderEx( bytes );
 		var chunks = ReadChunks( ref reader );
 		var data = FindChunk( chunks, Ebxd ) ?? throw new InvalidDataException( "Missing EBXD." );
@@ -357,6 +364,9 @@ internal sealed class EbxDocument
 
 	public static EbxDocument Read( ReadOnlySpan<byte> bytes )
 	{
+		if ( bytes.Length >= 0x40 && System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.Slice( 0, 4 ) ) == Ebx1Magic )
+			return ReadEbx1( bytes );
+
 		var reader = new BinaryReaderEx( bytes );
 		var chunks = ReadChunks( ref reader );
 		var dataChunk = FindChunk( chunks, Ebxd ) ?? throw new InvalidDataException( "Missing EBXD chunk." );
@@ -672,5 +682,387 @@ internal sealed class EbxDocument
 		long target = (long)basePos + displacement;
 		if ( target < dataStart || target >= dataEnd ) return string.Empty;
 		return ReadStringAt( bytes, (int)target, dataEnd );
+	}
+
+	// =========================================================================
+	// Classic Frostbite 3 EBX1 (0x0FB2D1CE — Mirror's Edge Catalyst, SWBF, BF1)
+	// =========================================================================
+
+	static uint Djb2Hash( string text )
+	{
+		uint h = 5381;
+		for ( int i = 0; i < text.Length; i++ )
+			h = (h * 33u) ^ text[i];
+		return h;
+	}
+
+	static EbxImportRef ReadRootIdentityEbx1( ReadOnlySpan<byte> bytes )
+	{
+		var reader = new BinaryReaderEx( bytes );
+		reader.Seek( 0x04 );
+		int stringsOff = (int)reader.U32();
+		reader.Seek( 0x12 );
+		ushort exportedRepCount = reader.U16();
+		reader.Seek( 0x1C );
+		int stringsLen = (int)reader.U32();
+		reader.Seek( 0x28 );
+		var fileGuid = reader.ReadGuid();
+
+		int dataStart = stringsOff + stringsLen;
+		if ( exportedRepCount > 0 && dataStart + 16 <= bytes.Length )
+		{
+			reader.Seek( dataStart );
+			return new EbxImportRef( fileGuid, reader.ReadGuid() );
+		}
+		return new EbxImportRef( fileGuid, Guid.Empty );
+	}
+
+	static (Guid FileGuid, string RootType) ReadHeaderSummaryEbx1( ReadOnlySpan<byte> bytes )
+	{
+		var reader = new BinaryReaderEx( bytes );
+		reader.Seek( 0x0C );
+		int extCount = (int)reader.U32();
+		reader.Seek( 0x10 );
+		ushort repCount = reader.U16();
+		reader.Skip( 4 ); // exportedRepCount + uniqueClassCount
+		ushort typeCount = reader.U16();
+		ushort fieldCount = reader.U16();
+		ushort typeNamesLen = reader.U16();
+		reader.Seek( 0x28 );
+		var fileGuid = reader.ReadGuid();
+
+		if ( repCount == 0 || typeCount == 0 ) return (fileGuid, string.Empty);
+
+		int tnStart = 0x40 + extCount * 32;
+		if ( tnStart + typeNamesLen > bytes.Length ) return (fileGuid, string.Empty);
+
+		var hashToName = BuildEbx1TypeNameMap( bytes.Slice( tnStart, typeNamesLen ) );
+		int typesPos = tnStart + typeNamesLen + fieldCount * 16;
+		int repPos = typesPos + typeCount * 16;
+		if ( repPos + 2 > bytes.Length ) return (fileGuid, string.Empty);
+
+		reader.Seek( repPos );
+		ushort rootTypeIdx = reader.U16();
+		if ( rootTypeIdx >= typeCount ) return (fileGuid, string.Empty);
+
+		reader.Seek( typesPos + rootTypeIdx * 16 );
+		uint rootHash = reader.U32();
+		return (fileGuid, hashToName.GetValueOrDefault( rootHash, string.Empty ));
+	}
+
+	static Dictionary<uint, string> BuildEbx1TypeNameMap( ReadOnlySpan<byte> span )
+	{
+		var map = new Dictionary<uint, string>();
+		int pos = 0;
+		while ( pos < span.Length )
+		{
+			int zero = span[pos..].IndexOf( (byte)0 );
+			if ( zero < 0 ) break;
+			if ( zero > 0 )
+			{
+				var s = Encoding.ASCII.GetString( span.Slice( pos, zero ) );
+				map.TryAdd( Djb2Hash( s ), s );
+			}
+			pos += zero + 1;
+		}
+		return map;
+	}
+
+	readonly record struct Ebx1ArrayInfo( uint Offset, uint Count, uint ComplexIndex );
+
+	static EbxDocument ReadEbx1( ReadOnlySpan<byte> bytes )
+	{
+		var reader = new BinaryReaderEx( bytes );
+		reader.Skip( 4 ); // magic 0x0FB2D1CE
+		int stringsOff = (int)reader.U32();
+		reader.U32(); // stringsAndDataLen
+		int extCount = (int)reader.U32();
+		ushort repeaterCount = reader.U16();
+		ushort exportedRepeaterCount = reader.U16();
+		reader.U16(); // uniqueClassCount
+		ushort typeCount = reader.U16();
+		ushort fieldCount = reader.U16();
+		ushort typeNamesLen = reader.U16();
+		int stringsLen = (int)reader.U32();
+		int arrayCount = (int)reader.U32();
+		int dataLen = (int)reader.U32();
+
+		var doc = new EbxDocument { FileGuid = reader.ReadGuid() };
+		reader.Skip( 8 ); // boxedValuesCount + boxedValuesOffset
+
+		// 1. External GUID imports
+		doc.Imports.Capacity = extCount;
+		for ( int i = 0; i < extCount; i++ )
+			doc.Imports.Add( new EbxImportRef( reader.ReadGuid(), reader.ReadGuid() ) );
+
+		// 2. Type/Field ASCII names indexed by DJB2 hash
+		int tnStart = reader.Position;
+		var hashToName = BuildEbx1TypeNameMap( bytes.Slice( tnStart, typeNamesLen ) );
+		reader.Seek( tnStart + typeNamesLen );
+
+		// 3. Field descriptors (16B each)
+		doc.Fields.Capacity = fieldCount;
+		for ( int i = 0; i < fieldCount; i++ )
+		{
+			uint nameHash = reader.U32();
+			ushort rawType = reader.U16();
+			ushort classRef = reader.U16();
+			uint dataOffset = reader.U32();
+			reader.U32(); // secondaryOffset
+			doc.Fields.Add( new EbxFieldDescriptor
+			{
+				NameHash = nameHash,
+				Name = hashToName.GetValueOrDefault( nameHash, string.Empty ),
+				EncodedType = rawType,
+				ClassRef = classRef,
+				DataOffset = dataOffset
+			} );
+		}
+
+		// 4. Type descriptors (16B each)
+		doc.Types.Capacity = typeCount;
+		for ( int i = 0; i < typeCount; i++ )
+		{
+			uint nameHash = reader.U32();
+			int fieldStart = reader.I32();
+			byte fCount = reader.U8();
+			byte alignment = reader.U8();
+			ushort rawType = reader.U16();
+			ushort size = reader.U16();
+			reader.U16(); // secondarySize
+			doc.Types.Add( new EbxTypeDescriptor
+			{
+				NameHash = nameHash,
+				Name = hashToName.GetValueOrDefault( nameHash, string.Empty ),
+				FieldIndex = fieldStart,
+				FieldCount = fCount,
+				Alignment = alignment,
+				EncodedType = rawType,
+				Size = size
+			} );
+		}
+
+		// 5. Instance repeaters (4B each)
+		var repeaters = new (ushort ComplexIndex, ushort Count)[repeaterCount];
+		int totalInstances = 0;
+		for ( int i = 0; i < repeaterCount; i++ )
+		{
+			ushort cIdx = reader.U16();
+			ushort rCnt = reader.U16();
+			repeaters[i] = (cIdx, rCnt);
+			totalInstances += rCnt;
+		}
+
+		reader.Align( 16 );
+
+		// 6. Array repeaters (12B each)
+		var arrays = new Ebx1ArrayInfo[arrayCount];
+		for ( int i = 0; i < arrayCount; i++ )
+			arrays[i] = new Ebx1ArrayInfo( reader.U32(), reader.U32(), reader.U32() );
+
+		int stringsEnd = Math.Min( bytes.Length, stringsOff + stringsLen );
+		int dataStart = stringsEnd;
+		int arrayDataStart = dataStart + dataLen;
+
+		// 7. Decode all instances sequentially
+		int cur = dataStart;
+		doc.Instances.Capacity = totalInstances;
+		for ( int repIdx = 0; repIdx < repeaters.Length; repIdx++ )
+		{
+			var (complexIdx, repCount) = repeaters[repIdx];
+			if ( complexIdx >= doc.Types.Count ) break;
+			var type = doc.Types[complexIdx];
+			int align = Math.Max( 1, (int)type.Alignment );
+			bool isExported = repIdx < exportedRepeaterCount;
+
+			for ( int r = 0; r < repCount; r++ )
+			{
+				cur = dataStart + AlignUp( cur - dataStart, align );
+				Guid instGuid = Guid.Empty;
+				if ( isExported )
+				{
+					if ( cur + 16 > bytes.Length ) break;
+					instGuid = new Guid( bytes.Slice( cur, 16 ) );
+					cur += 16;
+				}
+
+				int instBase;
+				int advance;
+				if ( align != 4 )
+				{
+					instBase = cur;
+					advance = type.Size;
+				}
+				else
+				{
+					instBase = cur - 8;
+					advance = Math.Max( 0, type.Size - 8 );
+				}
+
+				var inst = new EbxInstance
+				{
+					Descriptor = complexIdx,
+					DataOffset = (uint)Math.Max( 0, instBase - dataStart ),
+					Exported = isExported,
+					InstanceGuid = instGuid,
+					TypeName = type.Name
+				};
+
+				if ( cur + advance <= bytes.Length )
+					inst.Object = ReadEbx1Object( bytes, doc, arrays, stringsOff, stringsEnd, arrayDataStart, complexIdx, instBase, depth: 0 );
+
+				doc.Instances.Add( inst );
+				cur += advance;
+			}
+		}
+
+		if ( doc.Instances.Count > 0 )
+			doc.RootType = doc.Instances[0].TypeName ?? string.Empty;
+
+		return doc;
+	}
+
+	static EbxObject ReadEbx1Object( ReadOnlySpan<byte> bytes, EbxDocument doc, Ebx1ArrayInfo[] arrays,
+		int stringsOff, int stringsEnd, int arrayDataStart, int descriptor, int basePos, int depth )
+	{
+		if ( depth > 16 || (uint)descriptor >= (uint)doc.Types.Count ) return null;
+		var type = doc.Types[descriptor];
+		var obj = new EbxObject { Descriptor = descriptor, TypeName = type.Name };
+		ReadEbx1Fields( bytes, doc, arrays, stringsOff, stringsEnd, arrayDataStart, obj, descriptor, type, basePos, depth );
+		return obj;
+	}
+
+	static void ReadEbx1Fields( ReadOnlySpan<byte> bytes, EbxDocument doc, Ebx1ArrayInfo[] arrays,
+		int stringsOff, int stringsEnd, int arrayDataStart, EbxObject output, int descriptor, EbxTypeDescriptor type, int basePos, int depth )
+	{
+		if ( depth > 16 ) return;
+		for ( int i = 0; i < type.FieldCount; i++ )
+		{
+			int fIdx = type.FieldIndex + i;
+			if ( (uint)fIdx >= (uint)doc.Fields.Count ) break;
+			var field = doc.Fields[fIdx];
+			var fType = (EbxFieldType)((field.EncodedType >> 4) & 0x1F);
+
+			if ( field.Name == "$" )
+			{
+				if ( field.ClassRef < doc.Types.Count && field.ClassRef != descriptor )
+				{
+					int inheritBase = field.DataOffset is 0 or 8 ? basePos : basePos + (int)field.DataOffset - 8;
+					ReadEbx1Fields( bytes, doc, arrays, stringsOff, stringsEnd, arrayDataStart, output, field.ClassRef, doc.Types[field.ClassRef], inheritBase, depth + 1 );
+				}
+				continue;
+			}
+			if ( fType == EbxFieldType.Inherited ) continue;
+
+			int pos = basePos + (int)field.DataOffset;
+			if ( pos < 0 || pos >= bytes.Length ) continue;
+			var val = ReadEbx1Value( bytes, doc, arrays, stringsOff, stringsEnd, arrayDataStart, fType, field.ClassRef, pos, depth + 1 );
+			output.Fields.Add( (field.Name ?? string.Empty, val) );
+		}
+	}
+
+	static int Ebx1ElementSize( EbxDocument doc, EbxFieldType ft, ushort classRef ) => ft switch
+	{
+		EbxFieldType.Boolean or EbxFieldType.Int8 or EbxFieldType.UInt8 => 1,
+		EbxFieldType.Int16 or EbxFieldType.UInt16 => 2,
+		EbxFieldType.Int32 or EbxFieldType.UInt32 or EbxFieldType.Float32 or EbxFieldType.Enumeration
+			or EbxFieldType.Pointer or EbxFieldType.CString or EbxFieldType.Array => 4,
+		EbxFieldType.Int64 or EbxFieldType.UInt64 or EbxFieldType.Float64 or EbxFieldType.ResourceRef
+			or EbxFieldType.FileRef or EbxFieldType.TypeRef or EbxFieldType.Delegate => 8,
+		EbxFieldType.Guid => 16,
+		EbxFieldType.Sha1 => 20,
+		EbxFieldType.String => 32,
+		EbxFieldType.Structure => classRef < doc.Types.Count ? doc.Types[classRef].Size : 4,
+		_ => 4
+	};
+
+	static object ReadEbx1Value( ReadOnlySpan<byte> bytes, EbxDocument doc, Ebx1ArrayInfo[] arrays,
+		int stringsOff, int stringsEnd, int arrayDataStart, EbxFieldType ft, ushort classRef, int pos, int depth )
+	{
+		if ( depth > 16 ) return null;
+		var reader = new BinaryReaderEx( bytes );
+		reader.Seek( pos );
+
+		switch ( ft )
+		{
+			case EbxFieldType.Boolean: return reader.Remaining >= 1 && reader.U8() != 0;
+			case EbxFieldType.Int8: return reader.Remaining >= 1 ? (long)reader.I8() : 0L;
+			case EbxFieldType.UInt8: return reader.Remaining >= 1 ? (ulong)reader.U8() : 0UL;
+			case EbxFieldType.Int16: return reader.Remaining >= 2 ? (long)reader.I16() : 0L;
+			case EbxFieldType.UInt16: return reader.Remaining >= 2 ? (ulong)reader.U16() : 0UL;
+			case EbxFieldType.Int32:
+			case EbxFieldType.Enumeration: return reader.Remaining >= 4 ? (long)reader.I32() : 0L;
+			case EbxFieldType.UInt32: return reader.Remaining >= 4 ? (ulong)reader.U32() : 0UL;
+			case EbxFieldType.Int64: return reader.Remaining >= 8 ? reader.I64() : 0L;
+			case EbxFieldType.UInt64: return reader.Remaining >= 8 ? reader.U64() : 0UL;
+			case EbxFieldType.Float32: return reader.Remaining >= 4 ? reader.F32() : 0f;
+			case EbxFieldType.Float64: return reader.Remaining >= 8 ? reader.F64() : 0d;
+			case EbxFieldType.Guid: return reader.Remaining >= 16 ? reader.ReadGuid() : Guid.Empty;
+			case EbxFieldType.Sha1: return reader.Remaining >= 20 ? reader.ReadSha1() : Array.Empty<byte>();
+			case EbxFieldType.ResourceRef: return reader.Remaining >= 8 ? new EbxResourceRef( reader.U64() ) : new EbxResourceRef( 0 );
+			case EbxFieldType.String: return reader.Remaining >= 32 ? reader.FixedString( 32 ) : string.Empty;
+			case EbxFieldType.CString:
+			{
+				if ( reader.Remaining < 4 ) return string.Empty;
+				uint off = reader.U32();
+				if ( off == uint.MaxValue ) return string.Empty;
+				return ReadStringAt( bytes, stringsOff + (int)off, stringsEnd );
+			}
+			case EbxFieldType.FileRef:
+			{
+				if ( reader.Remaining < 8 ) return string.Empty;
+				uint off = reader.U32();
+				if ( off == uint.MaxValue ) return string.Empty;
+				return ReadStringAt( bytes, stringsOff + (int)off, stringsEnd );
+			}
+			case EbxFieldType.Pointer:
+			{
+				if ( reader.Remaining < 4 ) return new EbxPointerRef( true, false, -1 );
+				uint raw = reader.U32();
+				if ( raw == 0 ) return new EbxPointerRef( true, false, -1 );
+				if ( (raw & 0x80000000u) != 0 )
+				{
+					int impIdx = (int)(raw & 0x7FFFFFFFu);
+					return (uint)impIdx < (uint)doc.Imports.Count
+						? new EbxPointerRef( false, true, impIdx )
+						: new EbxPointerRef( true, false, -1 );
+				}
+				int instIndex = (int)raw - 1;
+				return instIndex >= 0
+					? new EbxPointerRef( false, false, instIndex )
+					: new EbxPointerRef( true, false, -1 );
+			}
+			case EbxFieldType.Array:
+			{
+				if ( reader.Remaining < 4 ) return new List<object>();
+				uint arrIdx = reader.U32();
+				if ( arrIdx == 0 || arrIdx >= (uint)arrays.Length ) return new List<object>();
+				var info = arrays[arrIdx];
+				if ( info.Count == 0 || info.ComplexIndex >= (uint)doc.Types.Count )
+					return new List<object>();
+				var arrType = doc.Types[(int)info.ComplexIndex];
+				if ( arrType.FieldCount == 0 || (uint)arrType.FieldIndex >= (uint)doc.Fields.Count )
+					return new List<object>();
+
+				var elemField = doc.Fields[arrType.FieldIndex];
+				var elemType = (EbxFieldType)((elemField.EncodedType >> 4) & 0x1F);
+				int elemSize = Math.Max( 1, Ebx1ElementSize( doc, elemType, elemField.ClassRef ) );
+				int startPos = arrayDataStart + (int)info.Offset;
+				if ( startPos < arrayDataStart || startPos >= bytes.Length ) return new List<object>();
+				int maxFit = (bytes.Length - startPos) / elemSize;
+				int count = (int)Math.Min( info.Count, (uint)Math.Min( maxFit, 262144 ) );
+				var list = new List<object>( count );
+				for ( int k = 0; k < count; k++ )
+				{
+					int ePos = startPos + k * elemSize;
+					list.Add( ReadEbx1Value( bytes, doc, arrays, stringsOff, stringsEnd, arrayDataStart, elemType, elemField.ClassRef, ePos, depth + 1 ) );
+				}
+				return list;
+			}
+			case EbxFieldType.Structure:
+				return ReadEbx1Object( bytes, doc, arrays, stringsOff, stringsEnd, arrayDataStart, classRef, pos, depth + 1 );
+			default:
+				return null;
+		}
 	}
 }

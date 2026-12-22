@@ -7,7 +7,7 @@ namespace Frostbite;
 /// <summary>Manages Frostbite TOC/CAS archives, indexed EBX/Resource/Chunk entries, and cached disk index.</summary>
 internal sealed class FrostbiteData : IDisposable
 {
-	const int CacheVersion = 1;
+	const int CacheVersion = 2;
 
 	public BaseFileSystem Files { get; }
 	public GameLayout Layout { get; }
@@ -152,8 +152,12 @@ internal sealed class FrostbiteData : IDisposable
 	public byte[] ReadAsset( NativeAsset asset )
 	{
 		var raw = ReadCasRaw( asset.Location );
-		var decoded = CasCodec.Decode( raw, (int)Math.Min( asset.OriginalSize, 64 * 1024 * 1024 ) );
-		return decoded;
+		if ( asset.HasDelta )
+		{
+			var deltaRaw = ReadCasRaw( asset.DeltaLocation );
+			return CasCodec.ApplyDelta( raw, deltaRaw );
+		}
+		return CasCodec.Decode( raw, (int)Math.Min( asset.OriginalSize, 64 * 1024 * 1024 ) );
 	}
 
 	string ComputeCacheKey( string mountIdent )
@@ -162,7 +166,7 @@ internal sealed class FrostbiteData : IDisposable
 		sb.Append( $"frostbite:{mountIdent}:v{CacheVersion}:head={Layout.Head}:" );
 		foreach ( var superbundle in Layout.Superbundles )
 		{
-			foreach ( var root in new[] { "Data", "Patch" } )
+			foreach ( var root in Layout.DataRoots.Concat( Layout.PatchRoots ) )
 			{
 				var path = $"{root}/{superbundle}.toc";
 				if ( Files.FileExists( path ) )
@@ -181,17 +185,23 @@ internal sealed class FrostbiteData : IDisposable
 		for ( int i = 0; i < Layout.Superbundles.Count; i++ )
 		{
 			var sb = Layout.Superbundles[i];
-			var dataPath = $"Data/{sb}.toc";
-			if ( Files.FileExists( dataPath ) )
+			foreach ( var root in Layout.DataRoots )
 			{
-				try { TocReader.ProcessToc( this, i, dataPath, overlay: false ); }
-				catch ( Exception ex ) { Log.Warning( $"Frostbite: failed to index {dataPath}: {ex.Message}" ); }
+				var dataPath = $"{root}/{sb}.toc";
+				if ( Files.FileExists( dataPath ) )
+				{
+					try { TocReader.ProcessToc( this, i, dataPath, overlay: false ); }
+					catch ( Exception ex ) { Log.Warning( $"Frostbite: failed to index {dataPath}: {ex.Message}" ); }
+				}
 			}
-			var patchPath = $"Patch/{sb}.toc";
-			if ( Files.FileExists( patchPath ) )
+			foreach ( var root in Layout.PatchRoots )
 			{
-				try { TocReader.ProcessToc( this, i, patchPath, overlay: true ); }
-				catch ( Exception ex ) { Log.Warning( $"Frostbite: failed to index {patchPath}: {ex.Message}" ); }
+				var patchPath = $"{root}/{sb}.toc";
+				if ( Files.FileExists( patchPath ) )
+				{
+					try { TocReader.ProcessToc( this, i, patchPath, overlay: true ); }
+					catch ( Exception ex ) { Log.Warning( $"Frostbite: failed to index {patchPath}: {ex.Message}" ); }
+				}
 			}
 		}
 
@@ -255,6 +265,17 @@ internal sealed class FrostbiteData : IDisposable
 				uint offset = reader.ReadUInt32();
 				uint size = reader.ReadUInt32();
 				asset.Location = new CasLocation( patch, installChunk, archive, offset, size );
+
+				asset.HasDelta = reader.ReadBoolean();
+				if ( asset.HasDelta )
+				{
+					bool dPatch = reader.ReadBoolean();
+					uint dChunk = reader.ReadUInt32();
+					ushort dArchive = reader.ReadUInt16();
+					uint dOffset = reader.ReadUInt32();
+					uint dSize = reader.ReadUInt32();
+					asset.DeltaLocation = new CasLocation( dPatch, dChunk, dArchive, dOffset, dSize );
+				}
 
 				int bCount = reader.ReadInt32();
 				for ( int j = 0; j < bCount; j++ ) asset.Bundles.Add( reader.ReadInt32() );
@@ -341,6 +362,16 @@ internal sealed class FrostbiteData : IDisposable
 				writer.Write( asset.Location.Archive );
 				writer.Write( asset.Location.Offset );
 				writer.Write( asset.Location.Size );
+
+				writer.Write( asset.HasDelta );
+				if ( asset.HasDelta )
+				{
+					writer.Write( asset.DeltaLocation.Patch );
+					writer.Write( asset.DeltaLocation.InstallChunk );
+					writer.Write( asset.DeltaLocation.Archive );
+					writer.Write( asset.DeltaLocation.Offset );
+					writer.Write( asset.DeltaLocation.Size );
+				}
 
 				writer.Write( asset.Bundles.Count );
 				foreach ( var b in asset.Bundles ) writer.Write( b );

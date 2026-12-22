@@ -8,7 +8,7 @@ See the full [Mount API docs](https://sbox.game/dev/doc/game-mounts/) to learn m
 
 ## Supported games
 
-**We support 59 of the 152,290 games released on Steam. Only 152,231 to go.** ([SteamDB, 4 December 2026](https://steamdb.info/stats/releases/))
+**We support 61 of the 152,290 games released on Steam. Only 152,229 to go.** ([SteamDB, 4 December 2026](https://steamdb.info/stats/releases/))
 
 ✅ supported · ⚠️ partial · ❌ not supported · ➖ not applicable · ❔ unverified
 
@@ -132,6 +132,8 @@ Games are ordered within each engine by the share of applicable features support
 | Game | Ident | Maps | NPCs | Weapons | Models | Anims | Sounds | Materials |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | [skate.](https://store.steampowered.com/app/3354750) | `skate` | ✅ | ➖ | ➖ | ✅ | ✅ | ✅ | ✅ |
+| [Battlefield 6](https://store.steampowered.com/app/2807960) | `bf6` | ✅ | ❌ | ❌ | ✅ | ❌ | ✅ | ✅ |
+| [Mirror's Edge Catalyst](https://store.steampowered.com/app/1233570) | `mec` | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ | ✅ |
 
 ## Development
 You will need a copy of s&box to develop mounts. You can get it on [Steam](https://store.steampowered.com/app/590830/sbox/) and switch to the [staging branch](https://sbox.game/dev/doc/getting-started/staging-branch), or  [build it from source](https://github.com/Facepunch/sbox-public).

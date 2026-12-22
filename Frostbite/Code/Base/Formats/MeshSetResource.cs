@@ -50,31 +50,61 @@ internal sealed class MeshSetResource
 		FrostbiteMeshKind Kind, int LodCount, int LodSize, int SectionSize,
 		int LodPointerTable, int BoundsMinOffset, int BoundsMaxOffset,
 		int DeclarationOffset, int ChunkIdOffset, int MaterialKeyOffset,
-		int BoneCount, bool AbsolutePointers );
+		int BoneCount, bool AbsolutePointers, bool IsClassicFb3 = false );
 
 	static LayoutInfo ReadLayout( ReadOnlySpan<byte> data )
 	{
 		if ( data.Length < 0xC0 )
 			throw new InvalidDataException( "MeshSet payload too small." );
 
-		bool current = BinaryPrimitives.ReadUInt32LittleEndian( data.Slice( 8, 4 ) ) == 0x180 &&
-			BinaryPrimitives.ReadUInt32LittleEndian( data.Slice( 12, 4 ) ) == 0;
+		uint sectionSizeHeader = BinaryPrimitives.ReadUInt32LittleEndian( data.Slice( 8, 4 ) );
+		uint headerZero = BinaryPrimitives.ReadUInt32LittleEndian( data.Slice( 12, 4 ) );
 
-		if ( current )
+		if ( sectionSizeHeader is (0x180u or 0x170u) && headerZero == 0 )
 		{
 			byte kind = data[0x7C];
 			uint rootSize = BinaryPrimitives.ReadUInt32LittleEndian( data.Slice( 0, 4 ) );
 			uint lodSize = BinaryPrimitives.ReadUInt32LittleEndian( data.Slice( 4, 4 ) );
-			if ( kind > 2 || rootSize != (kind == 0 ? 0xC0u : 0xD0u) )
-				throw new NotSupportedException( $"Unsupported current Frostbite MeshSet (kind={kind}, rootSize=0x{rootSize:X})." );
-			int lodCount = BinaryPrimitives.ReadUInt16LittleEndian( data.Slice( 0xB4, 2 ) );
+			bool isBf6 = sectionSizeHeader == 0x170u;
+
+			uint expectedRoot = isBf6
+				? (kind == 0 ? 0xB0u : 0xC0u)
+				: (kind == 0 ? 0xC0u : 0xD0u);
+			if ( kind > 2 || (rootSize != expectedRoot && rootSize != expectedRoot + 0x10u && rootSize != expectedRoot - 0x10u) )
+				throw new NotSupportedException( $"Unsupported current Frostbite MeshSet (kind={kind}, rootSize=0x{rootSize:X}, secSize=0x{sectionSizeHeader:X})." );
+
+			int lodCountOff = isBf6 ? 0xA4 : 0xB4;
+			int boneCountOff = isBf6 ? 0xB4 : 0xC4;
+			int lodCount = BinaryPrimitives.ReadUInt16LittleEndian( data.Slice( lodCountOff, 2 ) );
 			if ( lodCount <= 0 || lodCount > 7 )
 				throw new InvalidDataException( $"Invalid MeshSet LOD count {lodCount}." );
-			int boneCount = kind == 1 ? BinaryPrimitives.ReadUInt16LittleEndian( data.Slice( 0xC4, 2 ) ) : 0;
-			return new LayoutInfo( (FrostbiteMeshKind)kind, lodCount, (int)lodSize, 0x180,
-				0x30, 0x10, 0x20, 0x70, 0x74, 0x138, boneCount, false );
+			int boneCount = kind == 1 && boneCountOff + 2 <= data.Length
+				? BinaryPrimitives.ReadUInt16LittleEndian( data.Slice( boneCountOff, 2 ) )
+				: 0;
+
+			return new LayoutInfo( (FrostbiteMeshKind)kind, lodCount, (int)lodSize, (int)sectionSizeHeader,
+				0x30, 0x10, 0x20,
+				isBf6 ? 0x64 : 0x70,
+				0x74,
+				isBf6 ? 0x130 : 0x138,
+				boneCount, false );
 		}
-		else
+
+		// Classic Frostbite 3 MeshSet (Mirror's Edge Catalyst, SWBF 2015, etc.):
+		// lod0 pointer @ 0x20 == 0x90, lodCount (u16) @ 0x8C, meshType (u32) @ lod0+0x00, sectionSize = 0x130, decl @ +0x4C.
+		ulong classicLod0 = BinaryPrimitives.ReadUInt64LittleEndian( data.Slice( 0x20, 8 ) );
+		if ( classicLod0 == 0x90 && data.Length >= 0x140 )
+		{
+			uint classicKind = BinaryPrimitives.ReadUInt32LittleEndian( data.Slice( 0x90, 4 ) );
+			int lodCount = BinaryPrimitives.ReadUInt16LittleEndian( data.Slice( 0x8C, 2 ) );
+			if ( classicKind <= 2 && lodCount is > 0 and <= 7 )
+			{
+				int lodSize = classicKind == 0 ? 0xB0 : 0xC0;
+				return new LayoutInfo( (FrostbiteMeshKind)classicKind, lodCount, lodSize, 0x130,
+					0x20, 0x00, 0x10, 0x4C, 0x64, -1, 0, true, IsClassicFb3: true );
+			}
+		}
+
 		{
 			byte kind = data[0x6C];
 			int lodCount = BinaryPrimitives.ReadUInt16LittleEndian( data.Slice( 0x9C, 2 ) );
@@ -110,7 +140,7 @@ internal sealed class MeshSetResource
 		}
 	}
 
-	public static MeshSetResource Read( ReadOnlySpan<byte> resource, Func<Guid, int, byte[]> readChunk, int? preferredLod = null )
+	public static MeshSetResource Read( ReadOnlySpan<byte> resource, Func<Guid, int, byte[]> readChunk, int? preferredLod = null, byte[] resourceMeta = null )
 	{
 		var layout = ReadLayout( resource );
 		var bMin = new Vector3(
@@ -122,6 +152,10 @@ internal sealed class MeshSetResource
 			BinaryPrimitives.ReadSingleLittleEndian( resource.Slice( layout.BoundsMaxOffset + 4, 4 ) ),
 			BinaryPrimitives.ReadSingleLittleEndian( resource.Slice( layout.BoundsMaxOffset + 8, 4 ) ) );
 
+		int inlineDataBase = resourceMeta is { Length: >= 8 }
+			? (int)BinaryPrimitives.ReadUInt32LittleEndian( resourceMeta.AsSpan( 0, 4 ) )
+			: -1;
+
 		int attempts = preferredLod.HasValue ? 1 : layout.LodCount;
 		Exception lastError = null;
 
@@ -132,7 +166,7 @@ internal sealed class MeshSetResource
 
 			try
 			{
-				return ReadLod( resource, layout, bMin, bMax, lodIdx, readChunk );
+				return ReadLod( resource, layout, bMin, bMax, lodIdx, readChunk, inlineDataBase );
 			}
 			catch ( Exception ex )
 			{
@@ -144,7 +178,7 @@ internal sealed class MeshSetResource
 	}
 
 	static MeshSetResource ReadLod( ReadOnlySpan<byte> data, LayoutInfo layout, Vector3 bMin, Vector3 bMax,
-		int lodIdx, Func<Guid, int, byte[]> readChunk )
+		int lodIdx, Func<Guid, int, byte[]> readChunk, int inlineDataBase )
 	{
 		int lod = ReadPointer( data, layout.LodPointerTable + lodIdx * 8, layout.LodSize, layout.AbsolutePointers );
 		int sectionCount = (int)BinaryPrimitives.ReadUInt32LittleEndian( data.Slice( lod + 8, 4 ) );
@@ -179,11 +213,33 @@ internal sealed class MeshSetResource
 		if ( indexUnit == 0 ) throw new NotSupportedException( $"Unsupported index format {indexFormat}." );
 
 		var chunkId = new Guid( data.Slice( lod + layout.ChunkIdOffset, 16 ) );
-		if ( chunkId == Guid.Empty ) throw new NotSupportedException( "Inline MeshSet geometry not supported." );
+		ReadOnlySpan<byte> chunk;
+		if ( chunkId == Guid.Empty )
+		{
+			if ( inlineDataBase <= 0 || inlineDataBase >= data.Length )
+				throw new NotSupportedException( "Inline MeshSet geometry missing resourceMeta offset." );
 
-		var chunkBytes = readChunk( chunkId, requiredBytes );
-		if ( chunkBytes is null || chunkBytes.Length < requiredBytes )
-			throw new InvalidDataException( $"MeshSet chunk {chunkId} truncated ({chunkBytes?.Length ?? 0} < {requiredBytes})." );
+			int inlineOff = inlineDataBase;
+			for ( int prev = 0; prev < lodIdx; prev++ )
+			{
+				int pLod = ReadPointer( data, layout.LodPointerTable + prev * 8, layout.LodSize, layout.AbsolutePointers );
+				var pCid = new Guid( data.Slice( pLod + layout.ChunkIdOffset, 16 ) );
+				if ( pCid != Guid.Empty ) continue;
+				int pIdx = (int)BinaryPrimitives.ReadUInt32LittleEndian( data.Slice( pLod + 0x58, 4 ) );
+				int pVtx = (int)BinaryPrimitives.ReadUInt32LittleEndian( data.Slice( pLod + 0x5C, 4 ) );
+				inlineOff = (inlineOff + pIdx + pVtx + 15) & ~15;
+			}
+			if ( inlineOff + requiredBytes > data.Length )
+				throw new InvalidDataException( $"Inline MeshSet LOD {lodIdx} truncated ({inlineOff}+{requiredBytes} > {data.Length})." );
+			chunk = data.Slice( inlineOff, requiredBytes );
+		}
+		else
+		{
+			var chunkBytes = readChunk( chunkId, requiredBytes );
+			if ( chunkBytes is null || chunkBytes.Length < requiredBytes )
+				throw new InvalidDataException( $"MeshSet chunk {chunkId} truncated ({chunkBytes?.Length ?? 0} < {requiredBytes})." );
+			chunk = chunkBytes.AsSpan();
+		}
 
 		var mesh = new MeshSetResource
 		{
@@ -194,31 +250,47 @@ internal sealed class MeshSetResource
 			BoundsMax = bMax
 		};
 
-		var chunk = chunkBytes.AsSpan();
-
 		for ( int secIdx = 0; secIdx < sectionCount; secIdx++ )
 		{
 			int sec = sectionsPtr + secIdx * layout.SectionSize;
 			int triangles = (int)BinaryPrimitives.ReadUInt32LittleEndian( data.Slice( sec + 0x20, 4 ) );
 			int vertices = (int)BinaryPrimitives.ReadUInt32LittleEndian( data.Slice( sec + 0x2C, 4 ) );
 			if ( triangles <= 0 || vertices <= 0 ) continue;
-			if ( data[sec + 0x1F] != 3 ) continue; // Must be triangle list
+			byte primType = data[sec + (layout.IsClassicFb3 ? 0x31 : 0x1F)];
+			if ( primType != 3 ) continue; // Must be triangle list
 
 			int decl = sec + layout.DeclarationOffset;
-			int elemCount = data[decl + 0x60];
-			int streamCount = data[decl + 0x61];
+			int elemCount = data[decl + (layout.IsClassicFb3 ? 0x50 : 0x60)];
+			int streamCount = data[decl + (layout.IsClassicFb3 ? 0x51 : 0x61)];
 			if ( elemCount <= 0 || elemCount > 16 || streamCount <= 0 || streamCount > 16 ) continue;
 
 			var preceding = new int[16];
 			var strides = new int[16];
 			int totalStride = 0;
 			bool validStreams = true;
-			for ( int s = 0; s < streamCount; s++ )
+			if ( layout.IsClassicFb3 )
 			{
-				preceding[s] = totalStride;
-				strides[s] = data[decl + 0x40 + s * 2];
-				if ( strides[s] == 0 || data[decl + 0x41 + s * 2] != 0 ) { validStreams = false; break; }
-				totalStride += strides[s];
+				// Classic FB3 stores up to 4 streams at decl+0x40 (4 bytes each: stride, classification)
+				// or single interleaved stream stride at sec+0x30.
+				for ( int s = 0; s < streamCount; s++ )
+				{
+					preceding[s] = totalStride;
+					int stStride = data[decl + 0x40 + s * 4];
+					if ( stStride == 0 && s == 0 ) stStride = data[sec + 0x30];
+					strides[s] = stStride;
+					if ( strides[s] == 0 ) { validStreams = false; break; }
+					totalStride += strides[s];
+				}
+			}
+			else
+			{
+				for ( int s = 0; s < streamCount; s++ )
+				{
+					preceding[s] = totalStride;
+					strides[s] = data[decl + 0x40 + s * 2];
+					if ( strides[s] == 0 || data[decl + 0x41 + s * 2] != 0 ) { validStreams = false; break; }
+					totalStride += strides[s];
+				}
 			}
 			if ( !validStreams ) continue;
 
@@ -227,10 +299,10 @@ internal sealed class MeshSetResource
 			if ( (long)vertexOffset + (long)vertices * totalStride > vertexBytes ) continue;
 			if ( (long)startIndex * indexUnit + (long)triangles * 3 * indexUnit > indexBytes ) continue;
 
-			int posStream = -1, uvStream = -1, uv1Stream = -1, tfStream = -1, colStream = -1;
+			int posStream = -1, uvStream = -1, uv1Stream = -1, tfStream = -1, nrmStream = -1, tanStream = -1, colStream = -1;
 			int bi0Stream = -1, bi1Stream = -1, bw0Stream = -1, bw1Stream = -1;
 			byte posFmt = 0, posOff = 0, uvFmt = 0, uvOff = 0, uv1Fmt = 0, uv1Off = 0;
-			byte tfFmt = 0, tfOff = 0, colFmt = 0, colOff = 0;
+			byte tfFmt = 0, tfOff = 0, nrmFmt = 0, nrmOff = 0, tanFmt = 0, tanOff = 0, colFmt = 0, colOff = 0;
 			byte bi0Fmt = 0, bi0Off = 0, bi1Fmt = 0, bi1Off = 0, bw0Fmt = 0, bw0Off = 0, bw1Fmt = 0, bw1Off = 0;
 
 			for ( int e = 0; e < elemCount; e++ )
@@ -249,6 +321,9 @@ internal sealed class MeshSetResource
 					case 3: bi1Stream = st; bi1Fmt = fmt; bi1Off = off; break;
 					case 4: bw0Stream = st; bw0Fmt = fmt; bw0Off = off; break;
 					case 5: bw1Stream = st; bw1Fmt = fmt; bw1Off = off; break;
+					case 6: nrmStream = st; nrmFmt = fmt; nrmOff = off; break;
+					case 7: tanStream = st; tanFmt = fmt; tanOff = off; break;
+					case 9: if ( !layout.IsClassicFb3 ) { tanStream = st; tanFmt = fmt; tanOff = off; } break;
 					case 0x1E: colStream = st; colFmt = fmt; colOff = off; break;
 					case 0x21: uvStream = st; uvFmt = fmt; uvOff = off; break;
 					case 0x22: uv1Stream = st; uv1Fmt = fmt; uv1Off = off; break;
@@ -256,19 +331,19 @@ internal sealed class MeshSetResource
 				}
 			}
 
-			if ( posStream < 0 || posFmt is not (3 or 8) ) continue;
+			if ( posStream < 0 || posFmt is not (3 or 7 or 8) ) continue;
 
 			int StreamBase( int stream, int off ) => vertexOffset + preceding[stream] * vertices + off;
 
-			var name = ReadStringPtr( data, sec + 8, layout.AbsolutePointers );
+			var name = ReadStringPtr( data, sec + (layout.IsClassicFb3 ? 0x10 : 8), layout.AbsolutePointers );
 			var section = new MeshSectionData
 			{
 				Name = name,
 				SectionIndex = secIdx,
-				MaterialIndex = BinaryPrimitives.ReadUInt16LittleEndian( data.Slice( sec + 0x1C, 2 ) ),
-				MaterialKey = BinaryPrimitives.ReadUInt64LittleEndian( data.Slice( sec + layout.MaterialKeyOffset, 8 ) ),
+				MaterialIndex = BinaryPrimitives.ReadUInt16LittleEndian( data.Slice( sec + (layout.IsClassicFb3 ? 0x18 : 0x1C), 2 ) ),
+				MaterialKey = layout.MaterialKeyOffset >= 0 ? BinaryPrimitives.ReadUInt64LittleEndian( data.Slice( sec + layout.MaterialKeyOffset, 8 ) ) : 0ul,
 				RenderCategories = renderCategories[secIdx],
-				ShadowOnly = uvStream < 0 && name.EndsWith( "_Shadow", StringComparison.OrdinalIgnoreCase ),
+				ShadowOnly = uvStream < 0 && (name.EndsWith( "_Shadow", StringComparison.OrdinalIgnoreCase ) || string.IsNullOrEmpty( name )),
 				Positions = new Vector3[vertices],
 				Indices = new int[triangles * 3]
 			};
@@ -276,12 +351,14 @@ internal sealed class MeshSetResource
 			// Read bone palette for skinned meshes
 			if ( layout.Kind == FrostbiteMeshKind.Skinned )
 			{
-				int boneCount = BinaryPrimitives.ReadUInt16LittleEndian( data.Slice( sec + 0x18, 2 ) );
-				if ( boneCount > 0 )
+				int boneCount = layout.IsClassicFb3
+					? BinaryPrimitives.ReadUInt16LittleEndian( data.Slice( sec + 0x42, 2 ) )
+					: BinaryPrimitives.ReadUInt16LittleEndian( data.Slice( sec + 0x18, 2 ) );
+				if ( boneCount > 0 && boneCount <= 512 )
 				{
 					try
 					{
-						int palPtr = ReadPointer( data, sec + 0x10, boneCount * 2, layout.AbsolutePointers );
+						int palPtr = ReadPointer( data, sec + (layout.IsClassicFb3 ? 0x44 : 0x10), boneCount * 2, layout.AbsolutePointers );
 						section.BonePalette = new ushort[boneCount];
 						for ( int b = 0; b < boneCount; b++ )
 							section.BonePalette[b] = BinaryPrimitives.ReadUInt16LittleEndian( data.Slice( palPtr + b * 2, 2 ) );
@@ -297,7 +374,7 @@ internal sealed class MeshSetResource
 			{
 				int at = pBase + v * pStride;
 				float x, y, z;
-				if ( posFmt == 8 )
+				if ( posFmt is (7 or 8) )
 				{
 					x = (float)BitConverter.UInt16BitsToHalf( BinaryPrimitives.ReadUInt16LittleEndian( chunk.Slice( at, 2 ) ) );
 					y = (float)BitConverter.UInt16BitsToHalf( BinaryPrimitives.ReadUInt16LittleEndian( chunk.Slice( at + 2, 2 ) ) );
@@ -411,6 +488,45 @@ internal sealed class MeshSetResource
 					var (n, t) = TangentFrameDecoder.Decode( chunk[at], chunk[at + 1], chunk[at + 2], chunk[at + 3] );
 					section.Normals[v] = n;
 					section.Tangents[v] = t;
+				}
+			}
+			else if ( nrmStream >= 0 && nrmFmt is (3 or 4 or 8) )
+			{
+				int nBase = StreamBase( nrmStream, nrmOff );
+				int nStride = strides[nrmStream];
+				bool nHalf = nrmFmt == 8;
+				section.Normals = new Vector3[vertices];
+				for ( int v = 0; v < vertices; v++ )
+				{
+					int at = nBase + v * nStride;
+					float nx = nHalf ? (float)BitConverter.UInt16BitsToHalf( BinaryPrimitives.ReadUInt16LittleEndian( chunk.Slice( at, 2 ) ) ) : BinaryPrimitives.ReadSingleLittleEndian( chunk.Slice( at, 4 ) );
+					float ny = nHalf ? (float)BitConverter.UInt16BitsToHalf( BinaryPrimitives.ReadUInt16LittleEndian( chunk.Slice( at + 2, 2 ) ) ) : BinaryPrimitives.ReadSingleLittleEndian( chunk.Slice( at + 4, 4 ) );
+					float nz = nHalf ? (float)BitConverter.UInt16BitsToHalf( BinaryPrimitives.ReadUInt16LittleEndian( chunk.Slice( at + 4, 2 ) ) ) : BinaryPrimitives.ReadSingleLittleEndian( chunk.Slice( at + 8, 4 ) );
+					var n = new Vector3( float.IsFinite( nx ) ? nx : 0, float.IsFinite( ny ) ? ny : 1, float.IsFinite( nz ) ? nz : 0 );
+					section.Normals[v] = n.LengthSquared > 1e-6f ? n.Normal : Vector3.Up;
+				}
+
+				if ( tanStream >= 0 && tanFmt is (3 or 4 or 8) )
+				{
+					int tBase = StreamBase( tanStream, tanOff );
+					int tStride = strides[tanStream];
+					bool tHalf = tanFmt == 8;
+					section.Tangents = new Vector4[vertices];
+					for ( int v = 0; v < vertices; v++ )
+					{
+						int at = tBase + v * tStride;
+						float tx = tHalf ? (float)BitConverter.UInt16BitsToHalf( BinaryPrimitives.ReadUInt16LittleEndian( chunk.Slice( at, 2 ) ) ) : BinaryPrimitives.ReadSingleLittleEndian( chunk.Slice( at, 4 ) );
+						float ty = tHalf ? (float)BitConverter.UInt16BitsToHalf( BinaryPrimitives.ReadUInt16LittleEndian( chunk.Slice( at + 2, 2 ) ) ) : BinaryPrimitives.ReadSingleLittleEndian( chunk.Slice( at + 4, 4 ) );
+						float tz = tHalf ? (float)BitConverter.UInt16BitsToHalf( BinaryPrimitives.ReadUInt16LittleEndian( chunk.Slice( at + 4, 2 ) ) ) : BinaryPrimitives.ReadSingleLittleEndian( chunk.Slice( at + 8, 4 ) );
+						float tw = tHalf ? (float)BitConverter.UInt16BitsToHalf( BinaryPrimitives.ReadUInt16LittleEndian( chunk.Slice( at + 6, 2 ) ) ) : (tanFmt == 4 ? BinaryPrimitives.ReadSingleLittleEndian( chunk.Slice( at + 12, 4 ) ) : 1f);
+						var tv = new Vector3( float.IsFinite( tx ) ? tx : 1, float.IsFinite( ty ) ? ty : 0, float.IsFinite( tz ) ? tz : 0 );
+						tv = tv.LengthSquared > 1e-6f ? tv.Normal : Vector3.Forward;
+						section.Tangents[v] = new Vector4( tv.x, tv.y, tv.z, tw < 0f ? -1f : 1f );
+					}
+				}
+				else
+				{
+					section.Tangents = ComputeDefaultTangents( section.Normals );
 				}
 			}
 			else

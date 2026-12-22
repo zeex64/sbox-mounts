@@ -22,10 +22,13 @@ internal sealed class ParsedLevel
 /// </summary>
 internal sealed class LevelCrawler
 {
-	// Verified Skate Frostbite TypeGuids
+	// Verified Skate & Battlefield 6 Frostbite TypeGuids
 	static readonly Guid TypeSubWorldRef = new( "53a303b0-6696-5565-b274-3a25591f19b5" );
 	static readonly Guid TypeLayerOrObjRef1 = new( "6d5d7882-eae8-e376-8c51-b80ca952f61d" );
 	static readonly Guid TypeLayerOrObjRef2 = new( "bcd73e17-e986-6503-1977-705246a347c3" );
+	static readonly Guid TypeObjRefBf6 = new( "6e747c11-2b0f-f724-9084-6b609eb8dd3e" );
+	static readonly Guid TypePrefabRefBf6 = new( "ada6a6a9-730d-98a8-e77c-534f52b03d78" );
+	static readonly Guid TypeWorldLayerRefBf6 = new( "3df930ad-14d3-3e01-ddab-1a00db057512" );
 	static readonly Guid TypeObjectBlueprint = new( "bf455610-dd1f-3727-3f17-52f05b965a84" );
 	static readonly Guid TypeStaticModelEntity = new( "cf76c8a3-917e-d0af-d672-c107f29e9340" );
 	static readonly Guid TypeStaticModelGroup = new( "8c00e8a2-9ffd-fe81-d4b3-afe0abb2ee8e" );
@@ -39,6 +42,7 @@ internal sealed class LevelCrawler
 	readonly Dictionary<Guid, string> ebxGuidToName = [];
 	readonly Dictionary<string, string> blueprintToMesh = new( StringComparer.OrdinalIgnoreCase );
 	readonly Dictionary<string, EbxRawDocument> docCache = new( StringComparer.OrdinalIgnoreCase );
+	readonly Dictionary<string, EbxDocument> classicDocCache = new( StringComparer.OrdinalIgnoreCase );
 	bool builtWorldGuidIndex;
 
 	public LevelCrawler( FrostbiteData data, string mountIdent )
@@ -125,6 +129,22 @@ internal sealed class LevelCrawler
 		}
 	}
 
+	EbxDocument LoadClassicDoc( string ebxName )
+	{
+		if ( string.IsNullOrEmpty( ebxName ) ) return null;
+		if ( classicDocCache.TryGetValue( ebxName, out var cached ) ) return cached;
+		var asset = data.FindEbx( ebxName );
+		if ( asset is null ) return classicDocCache[ebxName] = null;
+		try
+		{
+			return classicDocCache[ebxName] = EbxDocument.Read( data.ReadAsset( asset ) );
+		}
+		catch
+		{
+			return classicDocCache[ebxName] = null;
+		}
+	}
+
 	public ParsedLevel Crawl( string levelPrefix, string title, Func<string, bool> sublevelFilter = null )
 	{
 		EnsureWorldGuidIndex();
@@ -141,13 +161,33 @@ internal sealed class LevelCrawler
 			if ( !n.StartsWith( prefix, StringComparison.OrdinalIgnoreCase ) ) continue;
 			if ( n.Contains( "_debug_" ) || n.Contains( "autotest" ) || n.Contains( "activitypresentation" ) ||
 				n.EndsWith( "_schematic" ) || n.Contains( "networkregistry" ) || n.Contains( "templatedescriptor" ) ||
-				n.Contains( "meshvariation" ) || n.Contains( "staticmodelgroup.physics" ) || n.Contains( "lighting_" ) ||
-				n.Contains( "_tod_" ) || n.Contains( "tod_" ) )
+				n.Contains( "meshvariation" ) || n.Contains( "staticmodelgroup.physics" ) || n.Contains( "lighting" ) ||
+				n.Contains( "_tod_" ) || n.Contains( "tod_" ) || n.Contains( "shaderstate" ) ||
+				n.Contains( "_predestruction" ) || n.Contains( "/occ_" ) || n.Contains( "/occluder" ) ||
+				n.Contains( "/pathfinding" ) || n.Contains( "/collision" ) || n.Contains( "/sound" ) ||
+				n.Contains( "/ui" ) || n.Contains( "/fx_" ) || n.Contains( "/backdrop" ) || n.Contains( "_backdrop" ) ||
+				n.Contains( "/winter_" ) || n.EndsWith( "_winter" ) || n.Contains( "_oob" ) || n.Contains( "/bd_" ) ||
+				n.Contains( "visualenvironments" ) || n.Contains( "_logic" ) || n.Contains( "_flow" ) ||
+				n.Contains( "_sound" ) || n.Contains( "_audio" ) || n.Contains( "_objectives" ) ||
+				n.Contains( "_collectibles" ) || n.Contains( "_ambient" ) || n.Contains( "_fx" ) )
 				continue;
 			if ( sublevelFilter is not null && !sublevelFilter( n ) ) continue;
 
-			// Prioritize root, wp_*, and *_sublevel files (the actual world-partition geometry cells)
-			if ( n.EndsWith( "_sublevel" ) || n.Contains( "/wp_" ) || n.Count( c => c == '/' ) == 3 )
+			// Prioritize root, wp_*, *_sublevel, BF6 _layers_world/*, and Classic FB3 (MEC) subworld/zone documents
+			int slashCount = n.Count( c => c == '/' );
+			int prefixSlashes = prefix.Count( c => c == '/' );
+			bool isBf6WorldLayer = n.Contains( "/_layers_world/" ) && !n.EndsWith( "_subworld" );
+			bool isBf6ContentLayer = n.EndsWith( "/_layers_content/content" ) ||
+				n.EndsWith( "/_layers_gameplay/gamemodes_small_art" ) ||
+				n.EndsWith( "/_layers_gameplay/destruction_gms" );
+			bool isClassicSubworld = data.Layout.HasClassicCatalogs &&
+				!n.Contains( "_radiosity" ) && !n.Contains( "_extrusion" ) && !n.Contains( "/crowds/" ) && !n.Contains( "/vistameshes/" ) &&
+				(slashCount <= prefixSlashes + 1 || n.Contains( "_zs" ) || n.Contains( "_props" ) || n.Contains( "_art" ) || n.Contains( "_buildings" ));
+
+			if ( n.EndsWith( "_sublevel" ) || n.EndsWith( "_sublvl" ) || n.Contains( "/wp_" ) || slashCount == prefixSlashes ||
+				isBf6WorldLayer || isBf6ContentLayer || isClassicSubworld || n.EndsWith( "/default_event" ) ||
+				n.Contains( "_architecture" ) || n.Contains( "_props" ) ||
+				n.Contains( "_vegetation" ) || n.Contains( "_terrain" ) )
 				levelEbxNames.Add( n );
 		}
 
@@ -169,15 +209,24 @@ internal sealed class LevelCrawler
 		}
 
 		docCache.Clear();
+		classicDocCache.Clear();
 		return result;
 	}
 
 	void CrawlDocument( string ebxName, Matrix4x4 parentMatrix, ParsedLevel result,
 		HashSet<string> visited, HashSet<string> seenPhysics, int depth )
 	{
-		if ( depth > 6 ) return;
-		var visitKey = depth == 0 ? ebxName : $"{ebxName}@{parentMatrix.M41:F1},{parentMatrix.M42:F1},{parentMatrix.M43:F1}";
+		if ( depth > 8 ) return;
+		var visitKey = parentMatrix == Matrix4x4.Identity
+			? ebxName
+			: $"{ebxName}@{parentMatrix.M41:F1},{parentMatrix.M42:F1},{parentMatrix.M43:F1}";
 		if ( !visited.Add( visitKey ) ) return;
+
+		if ( data.Layout.HasClassicCatalogs )
+		{
+			CrawlClassicDocument( ebxName, parentMatrix, result, visited, seenPhysics, depth );
+			return;
+		}
 
 		var doc = LoadDoc( ebxName );
 		if ( doc is null ) return;
@@ -192,30 +241,43 @@ internal sealed class LevelCrawler
 				if ( doc.EbxdStart + memberOff + SmgMemberStride > doc.EbxdEnd ) break;
 
 				string meshName = null;
-				if ( doc.TryReadImport( memberOff + 0x28, out var meshImp ) &&
-					ebxGuidToName.TryGetValue( meshImp.FileGuid, out var mName ) )
+				RawEbxArray tfArr = default;
+				bool hasTransforms = false;
+
+				// Layout A (Skate): Mesh IMP @+0x28, MemberType IMP @+0x50, InstanceTransforms[] PTR @+0x80
+				if ( doc.TryReadArray( memberOff + 0x80, out var skateTf ) && skateTf.Count > 0 && skateTf.ElementTypeGuid == TypeLinearTransform )
 				{
-					meshName = mName;
+					tfArr = skateTf;
+					hasTransforms = true;
+					if ( doc.TryReadImport( memberOff + 0x28, out var meshImp ) &&
+						ebxGuidToName.TryGetValue( meshImp.FileGuid, out var mName ) )
+						meshName = mName;
+					else if ( doc.TryReadImport( memberOff + 0x50, out var bpImp ) &&
+						ebxGuidToName.TryGetValue( bpImp.FileGuid, out var bpName ) )
+						meshName = ResolveBlueprintToMesh( bpName );
 				}
-				else if ( doc.TryReadImport( memberOff + 0x50, out var bpImp ) &&
-					ebxGuidToName.TryGetValue( bpImp.FileGuid, out var bpName ) )
+				// Layout B (Battlefield 6): InstanceTransforms[] PTR @+0x58, MemberType IMP @+0x70, Mesh IMP @+0xA0
+				else if ( doc.TryReadArray( memberOff + 0x58, out var bf6Tf ) && bf6Tf.Count > 0 && bf6Tf.ElementTypeGuid == TypeLinearTransform )
 				{
-					meshName = ResolveBlueprintToMesh( bpName );
+					tfArr = bf6Tf;
+					hasTransforms = true;
+					if ( doc.TryReadImport( memberOff + 0xA0, out var meshImp ) &&
+						ebxGuidToName.TryGetValue( meshImp.FileGuid, out var mName ) )
+						meshName = mName;
+					else if ( doc.TryReadImport( memberOff + 0x70, out var bpImp ) &&
+						ebxGuidToName.TryGetValue( bpImp.FileGuid, out var bpName ) )
+						meshName = ResolveBlueprintToMesh( bpName );
 				}
 
-				if ( string.IsNullOrEmpty( meshName ) || data.FindResource( meshName ) is null ) continue;
+				if ( !hasTransforms || string.IsNullOrEmpty( meshName ) || IsIgnoredBlueprint( meshName ) || data.FindResource( meshName ) is null ) continue;
 
-				// Read InstanceTransforms array at +0x80 (64-byte Frostbite LinearTransform entries)
-				if ( doc.TryReadArray( memberOff + 0x80, out var tfArr ) && tfArr.Count > 0 && tfArr.ElementTypeGuid == TypeLinearTransform )
+				for ( int t = 0; t < tfArr.Count; t++ )
 				{
-					for ( int t = 0; t < tfArr.Count; t++ )
-					{
-						uint tfOff = tfArr.Offset + (uint)(t * 64);
-						if ( doc.EbxdStart + tfOff + 64 > doc.EbxdEnd ) break;
-						var local = doc.ReadLinearTransformSbox( tfOff );
-						var world = parentMatrix == Matrix4x4.Identity ? local : local * parentMatrix;
-						result.Placements.Add( new LevelMeshPlacement( meshName, world ) );
-					}
+					uint tfOff = tfArr.Offset + (uint)(t * 64);
+					if ( doc.EbxdStart + tfOff + 64 > doc.EbxdEnd ) break;
+					var local = doc.ReadLinearTransformSbox( tfOff );
+					var world = parentMatrix == Matrix4x4.Identity ? local : local * parentMatrix;
+					result.Placements.Add( new LevelMeshPlacement( meshName, world ) );
 				}
 			}
 		}
@@ -226,8 +288,9 @@ internal sealed class LevelCrawler
 			if ( inst.TypeGuid == TypeSubWorldRef )
 			{
 				var bundleName = doc.TryReadString( inst.Offset + 0xC8 )?.ToLowerInvariant();
-				if ( string.IsNullOrEmpty( bundleName ) || bundleName.Contains( "_debug_" ) || bundleName.Contains( "autotest" ) ||
-					bundleName.Contains( "lighting_" ) || bundleName.Contains( "activitypresentation" ) )
+				if ( string.IsNullOrEmpty( bundleName ) || IsIgnoredBlueprint( bundleName ) ||
+					bundleName.Contains( "lighting_" ) || bundleName.Contains( "activitypresentation" ) ||
+					bundleName.Contains( "/winter_" ) || bundleName.EndsWith( "_winter" ) )
 					continue;
 				var local = doc.ReadLinearTransformSbox( inst.Offset + 0x20 );
 				var world = parentMatrix == Matrix4x4.Identity ? local : local * parentMatrix;
@@ -247,27 +310,37 @@ internal sealed class LevelCrawler
 			}
 			else if ( inst.TypeGuid == TypeStaticModelEntity )
 			{
-				if ( doc.TryReadImport( inst.Offset + 0xD8, out var meshImp ) &&
-					ebxGuidToName.TryGetValue( meshImp.FileGuid, out var meshName ) &&
-					data.FindResource( meshName ) is not null )
+				// BF6 stores Mesh import at +0xC0; Skate stores Mesh import at +0xD8
+				string meshName = null;
+				foreach ( uint off in new uint[] { 0xC0u, 0xD8u } )
+				{
+					if ( doc.TryReadImport( inst.Offset + off, out var meshImp ) &&
+						ebxGuidToName.TryGetValue( meshImp.FileGuid, out var candidate ) &&
+						data.FindResource( candidate ) is { ResourceType: MeshSetResource.ResourceTypeHash } )
+					{
+						meshName = candidate;
+						break;
+					}
+				}
+				if ( meshName is not null && !IsIgnoredBlueprint( meshName ) )
 				{
 					var local = doc.ReadLinearTransformSbox( inst.Offset + 0x20 );
 					var world = parentMatrix == Matrix4x4.Identity ? local : local * parentMatrix;
 					result.Placements.Add( new LevelMeshPlacement( meshName, world ) );
 				}
 			}
-			else if ( inst.TypeGuid == TypeLayerOrObjRef1 || inst.TypeGuid == TypeLayerOrObjRef2 )
+			else if ( inst.TypeGuid == TypeLayerOrObjRef1 || inst.TypeGuid == TypeLayerOrObjRef2 ||
+				inst.TypeGuid == TypeObjRefBf6 || inst.TypeGuid == TypePrefabRefBf6 || inst.TypeGuid == TypeWorldLayerRefBf6 )
 			{
 				if ( !doc.TryReadImport( inst.Offset + 0x70, out var bpImp ) ) continue;
 				if ( !ebxGuidToName.TryGetValue( bpImp.FileGuid, out var bpName ) ) continue;
-				if ( bpName.Contains( "_debug_" ) || bpName.Contains( "autotest" ) || bpName.Contains( "lighting_" ) )
-					continue;
+				if ( IsIgnoredBlueprint( bpName ) ) continue;
 
 				var local = doc.ReadLinearTransformSbox( inst.Offset + 0x20 );
 				var world = parentMatrix == Matrix4x4.Identity ? local : local * parentMatrix;
 
 				var directMesh = ResolveBlueprintToMesh( bpName );
-				if ( !string.IsNullOrEmpty( directMesh ) )
+				if ( !string.IsNullOrEmpty( directMesh ) && !IsIgnoredBlueprint( directMesh ) )
 				{
 					result.Placements.Add( new LevelMeshPlacement( directMesh, world ) );
 				}
@@ -279,32 +352,316 @@ internal sealed class LevelCrawler
 		}
 	}
 
+	static bool IsIgnoredBlueprint( string bpName )
+	{
+		if ( string.IsNullOrEmpty( bpName ) ) return true;
+		return bpName.Contains( "_debug_" ) || bpName.Contains( "autotest" ) || bpName.Contains( "lighting" ) ||
+			bpName.Contains( "/fx/" ) || bpName.StartsWith( "fx/" ) || bpName.Contains( "/fx_" ) ||
+			bpName.Contains( "sound/" ) || bpName.Contains( "audio/" ) || bpName.Contains( "logicprefabs/" ) ||
+			bpName.Contains( "editormarker" ) || bpName.Contains( "decalvol_" ) || bpName.Contains( "occluder" ) ||
+			bpName.Contains( "capturepoint" ) || bpName.Contains( "telemetry" ) || bpName.Contains( "_predestruction" ) ||
+			bpName.Contains( "destructionvolume" ) || bpName.Contains( "affector_" ) ||
+			bpName.Contains( "/backdrop" ) || bpName.Contains( "_backdrop" ) ||
+			bpName.Contains( "/bd_" ) || bpName.Contains( "_bd_" ) || bpName.Contains( "_oob" ) ||
+			bpName.Contains( "smokeplume" ) || bpName.Contains( "ob_fx_" ) || bpName.Contains( "ambwar" ) ||
+			bpName.Contains( "skydome" ) || bpName.Contains( "cloudplane" ) || bpName.Contains( "fogvolume" );
+	}
+
 	string ResolveBlueprintToMesh( string bpName )
 	{
 		if ( string.IsNullOrEmpty( bpName ) ) return null;
 		if ( blueprintToMesh.TryGetValue( bpName, out var cached ) ) return cached;
 
-		// Fast path: if "<bpName>_mesh" already exists as a MeshSet resource, return it directly!
+		// Fast path 1: "<bpName>_mesh" exists directly as a MeshSet resource
 		var guess = bpName + "_mesh";
 		if ( data.FindResource( guess ) is { ResourceType: MeshSetResource.ResourceTypeHash } )
 			return blueprintToMesh[bpName] = guess;
 
-		// Otherwise inspect the ObjectBlueprint EBX for a StaticModelEntityData's Mesh import at +0xD8
+		// Fast path 2: BF6 dynamic destruction prefabs (*_ddpf_nongroupable_autogen, *_ddpf) map to <stem>_mesh
+		var stem = bpName;
+		if ( stem.EndsWith( "_ddpf_nongroupable_autogen", StringComparison.OrdinalIgnoreCase ) )
+			stem = stem[..^"_ddpf_nongroupable_autogen".Length];
+		else if ( stem.EndsWith( "_ddpf", StringComparison.OrdinalIgnoreCase ) )
+			stem = stem[..^"_ddpf".Length];
+		if ( !ReferenceEquals( stem, bpName ) &&
+			data.FindResource( stem + "_mesh" ) is { ResourceType: MeshSetResource.ResourceTypeHash } )
+			return blueprintToMesh[bpName] = stem + "_mesh";
+
+		// Fast path 3: inspect ObjectBlueprint EBX for a direct StaticModelEntityData's Mesh import
+		if ( data.Layout.HasClassicCatalogs )
+		{
+			var cdoc = LoadClassicDoc( bpName );
+			if ( cdoc is not null )
+			{
+				foreach ( var inst in cdoc.Instances )
+				{
+					if ( inst.Object is null ) continue;
+					if ( inst.TypeName?.Contains( "StaticModelEntityData", StringComparison.OrdinalIgnoreCase ) == true ||
+						inst.TypeName?.Contains( "MeshProxyEntityData", StringComparison.OrdinalIgnoreCase ) == true )
+					{
+						if ( inst.Object.GetPointer( "Mesh" ) is { IsExternal: true } mp &&
+							cdoc.ResolveImport( mp ) is { } imp &&
+							ebxGuidToName.TryGetValue( imp.FileGuid, out var meshName ) &&
+							data.FindResource( meshName ) is { ResourceType: MeshSetResource.ResourceTypeHash } )
+						{
+							return blueprintToMesh[bpName] = meshName;
+						}
+					}
+				}
+			}
+			return blueprintToMesh[bpName] = null;
+		}
+
 		var doc = LoadDoc( bpName );
-		if ( doc is not null )
+		if ( doc is not null && doc.Instances.Length > 0 && doc.Instances[0].TypeGuid == TypeObjectBlueprint )
 		{
 			foreach ( var inst in doc.Instances )
 			{
-				if ( inst.TypeGuid == TypeStaticModelEntity &&
-					doc.TryReadImport( inst.Offset + 0xD8, out var meshImp ) &&
-					ebxGuidToName.TryGetValue( meshImp.FileGuid, out var meshName ) &&
-					data.FindResource( meshName ) is { ResourceType: MeshSetResource.ResourceTypeHash } )
+				if ( inst.TypeGuid != TypeStaticModelEntity ) continue;
+				foreach ( uint off in new uint[] { 0xC0u, 0xD8u } )
 				{
-					return blueprintToMesh[bpName] = meshName;
+					if ( doc.TryReadImport( inst.Offset + off, out var meshImp ) &&
+						ebxGuidToName.TryGetValue( meshImp.FileGuid, out var meshName ) &&
+						data.FindResource( meshName ) is { ResourceType: MeshSetResource.ResourceTypeHash } )
+					{
+						return blueprintToMesh[bpName] = meshName;
+					}
 				}
 			}
 		}
 
 		return blueprintToMesh[bpName] = null;
+	}
+
+	void CrawlClassicDocument( string ebxName, Matrix4x4 parentMatrix, ParsedLevel result,
+		HashSet<string> visited, HashSet<string> seenPhysics, int depth )
+	{
+		var doc = LoadClassicDoc( ebxName );
+		if ( doc is null ) return;
+
+		string ResolvePtrToEbxName( EbxPointerRef? ptr )
+		{
+			if ( ptr is not { IsExternal: true } ext ) return null;
+			if ( doc.ResolveImport( ext ) is not { } imp ) return null;
+			return ebxGuidToName.GetValueOrDefault( imp.FileGuid );
+		}
+
+		// Lazily decode Havok StaticModelGroup transforms (staticmodelgroup_physics_win32) if referenced by GroupHavokAsset
+		Matrix4x4[] havokTransforms = null;
+		bool loadedHavok = false;
+		Matrix4x4[] GetHavokTransforms()
+		{
+			if ( loadedHavok ) return havokTransforms;
+			loadedHavok = true;
+			foreach ( var hInst in doc.Instances )
+			{
+				if ( !string.Equals( hInst.TypeName, "GroupHavokAsset", StringComparison.OrdinalIgnoreCase ) ) continue;
+				ulong rid = hInst.Object?.GetResourceRef( "Resource" ) ?? 0;
+				var physRes = rid != 0 ? data.FindResource( rid ) : null;
+				if ( physRes is null ) continue;
+				try
+				{
+					var pBytes = data.ReadAsset( physRes );
+					havokTransforms = ReadClassicHavokTransforms( pBytes );
+					if ( havokTransforms is { Length: > 0 } ) break;
+				}
+				catch { }
+			}
+			return havokTransforms;
+		}
+
+		foreach ( var inst in doc.Instances )
+		{
+			var obj = inst.Object;
+			var tn = inst.TypeName ?? string.Empty;
+			if ( obj is null ) continue;
+
+			if ( tn.Equals( "StaticModelGroupEntityData", StringComparison.OrdinalIgnoreCase ) )
+			{
+				var members = obj.GetArray( "MemberDatas" );
+				var groupTransforms = obj.GetArray( "InstanceTransforms" );
+				int groupTfCursor = 0;
+
+				if ( members is not null )
+				{
+					foreach ( var mObj in members.OfType<EbxObject>() )
+					{
+						var memberName = ResolvePtrToEbxName( mObj.GetPointer( "MeshAsset" ) )
+							?? ResolvePtrToEbxName( mObj.GetPointer( "MemberType" ) )
+							?? ResolvePtrToEbxName( mObj.GetPointer( "Mesh" ) );
+						var meshName = !string.IsNullOrEmpty( memberName )
+							? (data.FindResource( memberName ) is { ResourceType: MeshSetResource.ResourceTypeHash }
+								? memberName
+								: ResolveBlueprintToMesh( memberName ))
+							: null;
+
+						var localTfs = mObj.GetArray( "InstanceTransforms" );
+						int instCount = (int)mObj.GetInt( "InstanceCount" );
+
+						if ( localTfs is not null && localTfs.Count > 0 )
+						{
+							if ( !string.IsNullOrEmpty( meshName ) && !IsIgnoredBlueprint( meshName ) )
+							{
+								foreach ( var tfObj in localTfs.OfType<EbxObject>() )
+								{
+									var local = ReadClassicLinearTransform( tfObj );
+									var world = parentMatrix == Matrix4x4.Identity ? local : local * parentMatrix;
+									result.Placements.Add( new LevelMeshPlacement( meshName, world ) );
+								}
+							}
+						}
+						else if ( groupTransforms is not null && instCount > 0 )
+						{
+							int take = Math.Min( instCount, groupTransforms.Count - groupTfCursor );
+							if ( !string.IsNullOrEmpty( meshName ) && !IsIgnoredBlueprint( meshName ) )
+							{
+								for ( int k = 0; k < take; k++ )
+								{
+									if ( groupTransforms[groupTfCursor + k] is not EbxObject tfObj ) continue;
+									var local = ReadClassicLinearTransform( tfObj );
+									var world = parentMatrix == Matrix4x4.Identity ? local : local * parentMatrix;
+									result.Placements.Add( new LevelMeshPlacement( meshName, world ) );
+								}
+							}
+							groupTfCursor += Math.Max( 0, instCount );
+						}
+						else if ( instCount > 0 && !string.IsNullOrEmpty( meshName ) && !IsIgnoredBlueprint( meshName ) )
+						{
+							// Classic Frostbite 3 (Mirror's Edge Catalyst): Havok-backed static models store their world transforms
+							// in GroupHavokAsset (staticmodelgroup_physics_win32) indexed by PhysicsPartRange.First..Last.
+							var hkTfs = GetHavokTransforms();
+							var rangeObj = mObj.GetObject( "PhysicsPartRange" );
+							if ( hkTfs is { Length: > 0 } && rangeObj is not null )
+							{
+								int first = (int)rangeObj.GetInt( "First" );
+								int last = (int)rangeObj.GetInt( "Last" );
+								int step = Math.Max( 1, (int)mObj.GetInt( "PhysicsPartCountPerInstance", 1 ) );
+								for ( int idx = first, taken = 0; idx <= last && idx < hkTfs.Length && taken < instCount; idx += step, taken++ )
+								{
+									if ( idx < 0 ) continue;
+									var local = hkTfs[idx];
+									var world = parentMatrix == Matrix4x4.Identity ? local : local * parentMatrix;
+									result.Placements.Add( new LevelMeshPlacement( meshName, world ) );
+								}
+							}
+						}
+					}
+				}
+			}
+			else if ( tn.Equals( "StaticModelEntityData", StringComparison.OrdinalIgnoreCase ) ||
+				tn.Equals( "MeshProxyEntityData", StringComparison.OrdinalIgnoreCase ) )
+			{
+				var meshName = ResolvePtrToEbxName( obj.GetPointer( "Mesh" ) );
+				if ( !string.IsNullOrEmpty( meshName ) && !IsIgnoredBlueprint( meshName ) &&
+					data.FindResource( meshName ) is { ResourceType: MeshSetResource.ResourceTypeHash } )
+				{
+					var local = obj.GetLinearTransform( "Transform" );
+					var world = parentMatrix == Matrix4x4.Identity ? local : local * parentMatrix;
+					result.Placements.Add( new LevelMeshPlacement( meshName, world ) );
+				}
+			}
+			else if ( tn.Equals( "SubWorldReferenceObjectData", StringComparison.OrdinalIgnoreCase ) )
+			{
+				var bundle = obj.GetString( "BundleName" )?.ToLowerInvariant();
+				if ( string.IsNullOrEmpty( bundle ) ) continue;
+				if ( bundle.StartsWith( "win32/" ) ) bundle = bundle["win32/".Length..];
+				if ( IsIgnoredBlueprint( bundle ) ) continue;
+				var local = obj.GetLinearTransform( "BlueprintTransform" );
+				var world = parentMatrix == Matrix4x4.Identity ? local : local * parentMatrix;
+				CrawlDocument( bundle, world, result, visited, seenPhysics, depth + 1 );
+			}
+			else if ( tn.EndsWith( "ReferenceObjectData", StringComparison.OrdinalIgnoreCase ) )
+			{
+				if ( tn.Contains( "CharacterSpawn", StringComparison.OrdinalIgnoreCase ) ||
+					tn.Contains( "VisualEnvironment", StringComparison.OrdinalIgnoreCase ) ||
+					tn.Contains( "Effect", StringComparison.OrdinalIgnoreCase ) )
+					continue;
+
+				var bpName = ResolvePtrToEbxName( obj.GetPointer( "Blueprint" ) );
+				if ( string.IsNullOrEmpty( bpName ) || IsIgnoredBlueprint( bpName ) ) continue;
+				var local = obj.GetLinearTransform( "BlueprintTransform" );
+				var world = parentMatrix == Matrix4x4.Identity ? local : local * parentMatrix;
+
+				var directMesh = ResolveBlueprintToMesh( bpName );
+				if ( !string.IsNullOrEmpty( directMesh ) && !IsIgnoredBlueprint( directMesh ) )
+				{
+					result.Placements.Add( new LevelMeshPlacement( directMesh, world ) );
+				}
+				else
+				{
+					CrawlDocument( bpName, world, result, visited, seenPhysics, depth + 1 );
+				}
+			}
+		}
+	}
+
+	/// <summary>
+	/// Extracts world transforms from Classic Frostbite 3 GroupHavokAsset (staticmodelgroup_physics_win32)
+	/// hkpStaticCompoundShape::m_instances array (stride 0x80: right4, up4, forward4, trans4, scale4).
+	/// </summary>
+	static Matrix4x4[] ReadClassicHavokTransforms( byte[] bytes )
+	{
+		if ( bytes is null || bytes.Length < 0x100 ) return null;
+		uint partCount = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.AsSpan( 0, 4 ) );
+		if ( partCount == 0 || partCount > 65536 ) return null;
+
+		uint expectedFlags = 0x80000000u | partCount;
+		int matOff = -1;
+		int scanLimit = Math.Min( bytes.Length - 8, 0x40000 );
+		for ( int p = 0x50; p < scanLimit; p += 4 )
+		{
+			if ( System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.AsSpan( p, 4 ) ) == partCount &&
+				System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.AsSpan( p + 4, 4 ) ) == expectedFlags )
+			{
+				int cand = p + 0x4C;
+				if ( cand + (long)partCount * 0x80 <= bytes.Length )
+				{
+					matOff = cand;
+					break;
+				}
+			}
+		}
+		if ( matOff < 0 ) return null;
+
+		var transforms = new Matrix4x4[partCount];
+		var span = bytes.AsSpan();
+		for ( int i = 0; i < (int)partCount; i++ )
+		{
+			int o = matOff + i * 0x80;
+			var right = new Vector3(
+				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o, 4 ) ),
+				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 4, 4 ) ),
+				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 8, 4 ) ) );
+			var up = new Vector3(
+				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 16, 4 ) ),
+				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 20, 4 ) ),
+				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 24, 4 ) ) );
+			var forward = new Vector3(
+				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 32, 4 ) ),
+				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 36, 4 ) ),
+				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 40, 4 ) ) );
+			var trans = new Vector3(
+				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 48, 4 ) ),
+				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 52, 4 ) ),
+				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 56, 4 ) ) );
+			float sx = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 64, 4 ) );
+			float sy = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 68, 4 ) );
+			float sz = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 72, 4 ) );
+			if ( float.IsFinite( sx ) && MathF.Abs( sx ) > 0.001f && MathF.Abs( sx ) < 1000f ) right *= sx;
+			if ( float.IsFinite( sy ) && MathF.Abs( sy ) > 0.001f && MathF.Abs( sy ) < 1000f ) up *= sy;
+			if ( float.IsFinite( sz ) && MathF.Abs( sz ) > 0.001f && MathF.Abs( sz ) < 1000f ) forward *= sz;
+
+			transforms[i] = Space.FromLinearTransform( right, up, forward, trans );
+		}
+		return transforms;
+	}
+
+	static Matrix4x4 ReadClassicLinearTransform( EbxObject obj )
+	{
+		var right = obj.GetVec3( "right", new Vector3( 1, 0, 0 ) );
+		var up = obj.GetVec3( "up", new Vector3( 0, 1, 0 ) );
+		var forward = obj.GetVec3( "forward", new Vector3( 0, 0, 1 ) );
+		var trans = obj.GetVec3( "trans", Vector3.Zero );
+		return Space.FromLinearTransform( right, up, forward, trans );
 	}
 }

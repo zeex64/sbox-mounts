@@ -100,6 +100,10 @@ internal sealed class StaticGeometry
 
 	public List<Model> Build( GameObject parent, string path )
 	{
+		const int maxUniqueVertsPerBatch = 180_000;
+		const int maxUniqueIndicesPerBatch = 450_000;
+		int maxFragsPerBatch = Math.Min( AggregateRenderer.MaxFragments, 1024 );
+
 		var models = new List<Model>();
 		foreach ( var ((material, shadows), fragments) in batches )
 		{
@@ -109,8 +113,35 @@ internal sealed class StaticGeometry
 				continue;
 			}
 
-			foreach ( var chunk in fragments.Chunk( AggregateRenderer.MaxFragments ) )
-				models.Add( BuildBatch( parent, $"{path}/static_{models.Count}", material, shadows, chunk ) );
+			var chunk = new List<Fragment>();
+			var seenParts = new HashSet<Part>( ReferenceEqualityComparer.Instance );
+			var seenIdxKeys = new HashSet<(Part, bool)>();
+			int uniqueVerts = 0;
+			int uniqueIndices = 0;
+
+			void FlushBatch()
+			{
+				if ( chunk.Count == 0 ) return;
+				models.Add( BuildBatch( parent, $"{path}/static_{models.Count}", material, shadows, chunk.ToArray() ) );
+				chunk.Clear();
+				seenParts.Clear();
+				seenIdxKeys.Clear();
+				uniqueVerts = 0;
+				uniqueIndices = 0;
+			}
+
+			foreach ( var frag in fragments )
+			{
+				int addV = seenParts.Contains( frag.Part ) ? 0 : frag.Part.Vertices.Length;
+				int addI = seenIdxKeys.Contains( (frag.Part, frag.IsMirrored) ) ? 0 : frag.Part.Indices.Length;
+				if ( chunk.Count > 0 && (chunk.Count >= maxFragsPerBatch || uniqueVerts + addV > maxUniqueVertsPerBatch || uniqueIndices + addI > maxUniqueIndicesPerBatch) )
+					FlushBatch();
+
+				chunk.Add( frag );
+				if ( seenParts.Add( frag.Part ) ) uniqueVerts += frag.Part.Vertices.Length;
+				if ( seenIdxKeys.Add( (frag.Part, frag.IsMirrored) ) ) uniqueIndices += frag.Part.Indices.Length;
+			}
+			FlushBatch();
 		}
 		return models;
 	}

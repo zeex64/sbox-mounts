@@ -9,19 +9,79 @@ internal sealed class GameLayout
 	public List<string> Superbundles { get; } = [];
 	public List<InstallChunk> InstallChunks { get; } = [];
 	public Dictionary<uint, int> PersistentCatalogMap { get; } = [];
+	public List<string> DataRoots { get; } = ["Data"];
+	public List<string> PatchRoots { get; } = ["Patch"];
+	public bool HasClassicCatalogs => classicSha1Locations.Count > 0;
+
+	readonly Dictionary<(uint Catalog, ushort Cas, bool Patch), string> resolvedCasPaths = [];
+	readonly Dictionary<string, CasLocation> classicSha1Locations = new( StringComparer.Ordinal );
+	readonly Dictionary<string, (CasLocation Base, CasLocation Delta)> classicSha1Deltas = new( StringComparer.Ordinal );
+	BaseFileSystem files;
+
+	public bool TryResolveClassicSha1( byte[] sha1, out CasLocation location, out CasLocation? deltaLocation )
+	{
+		deltaLocation = null;
+		if ( sha1 is null || sha1.Length != 20 ) { location = default; return false; }
+		var key = Convert.ToHexString( sha1 );
+		if ( classicSha1Deltas.TryGetValue( key, out var d ) )
+		{
+			location = d.Base;
+			deltaLocation = d.Delta;
+			return true;
+		}
+		return classicSha1Locations.TryGetValue( key, out location );
+	}
 
 	public string CasPath( uint persistentIndex, ushort casIndex, bool patch )
 	{
 		if ( !PersistentCatalogMap.TryGetValue( persistentIndex, out int idx ) )
 			throw new KeyNotFoundException( $"Unknown Frostbite persistent catalog {persistentIndex}." );
+
+		var key = (persistentIndex, casIndex, patch);
+		lock ( resolvedCasPaths )
+		{
+			if ( resolvedCasPaths.TryGetValue( key, out var cached ) ) return cached;
+		}
+
 		var chunk = InstallChunks[idx];
-		var root = patch ? "Patch" : "Data";
-		return $"{root}/Win32/{chunk.Name}/cas_{casIndex:D2}.cas";
+		var primaryRoots = patch ? PatchRoots : DataRoots;
+		var fallbackRoots = patch ? DataRoots : PatchRoots;
+		string found = null;
+
+		foreach ( var root in primaryRoots )
+		{
+			var candidate = $"{root}/Win32/{chunk.Name}/cas_{casIndex:D2}.cas";
+			if ( files is null || files.FileExists( candidate ) ) { found = candidate; break; }
+		}
+		if ( found is null && files is not null )
+		{
+			foreach ( var root in fallbackRoots )
+			{
+				var candidate = $"{root}/Win32/{chunk.Name}/cas_{casIndex:D2}.cas";
+				if ( files.FileExists( candidate ) ) { found = candidate; break; }
+			}
+		}
+
+		found ??= $"{(patch ? "Patch" : "Data")}/Win32/{chunk.Name}/cas_{casIndex:D2}.cas";
+		lock ( resolvedCasPaths ) resolvedCasPaths[key] = found;
+		return found;
 	}
 
 	public static GameLayout Read( BaseFileSystem files, bool includePatch = true )
 	{
-		var layout = new GameLayout();
+		var layout = new GameLayout { files = files };
+
+		// Discover DLC roots under Update/*/Data and Update/*/Patch (used by Battlefield 6, etc.)
+		if ( files.DirectoryExists( "Update" ) )
+		{
+			foreach ( var dlc in files.FindDirectory( "Update" ).OrderBy( d => d, StringComparer.OrdinalIgnoreCase ) )
+			{
+				var dRoot = $"Update/{dlc}/Data";
+				if ( files.DirectoryExists( dRoot ) ) layout.DataRoots.Add( dRoot );
+				var pRoot = $"Update/{dlc}/Patch";
+				if ( files.DirectoryExists( pRoot ) ) layout.PatchRoots.Add( pRoot );
+			}
+		}
 
 		void Ingest( string path, bool primary )
 		{
@@ -53,7 +113,8 @@ internal sealed class GameLayout
 				if ( entry.GetBool( "testDLC" ) ) continue;
 				var id = entry.GetGuid( "id" );
 				var name = entry.GetString( "name" ) ?? string.Empty;
-				var persistentIndex = entry.GetUInt32( "persistentIndex" );
+				bool hasPersistent = entry.Find( "persistentIndex" ) is not null;
+				var persistentIndex = hasPersistent ? entry.GetUInt32( "persistentIndex" ) : (uint)layout.InstallChunks.Count;
 				var alwaysInstalled = entry.GetBool( "alwaysInstalled" );
 				var sbList = new List<string>();
 				if ( entry.GetList( "superbundles" ) is { } chunkSbs )
@@ -66,10 +127,12 @@ internal sealed class GameLayout
 				if ( existingIndex < 0 )
 				{
 					existingIndex = layout.InstallChunks.Count;
+					if ( !hasPersistent ) persistentIndex = (uint)existingIndex;
 					layout.InstallChunks.Add( new InstallChunk( id, name, persistentIndex, alwaysInstalled, sbList ) );
 				}
 				else
 				{
+					if ( !hasPersistent ) persistentIndex = layout.InstallChunks[existingIndex].PersistentIndex;
 					var target = layout.InstallChunks[existingIndex];
 					foreach ( var sb in sbList )
 						if ( !target.Superbundles.Contains( sb ) )
@@ -81,7 +144,83 @@ internal sealed class GameLayout
 
 		Ingest( "Data/layout.toc", true );
 		if ( includePatch ) Ingest( "Patch/layout.toc", true );
+
+		// Load Classic Frostbite 3 cas.cat catalogs (Mirror's Edge Catalyst, SWBF, BF1, etc.)
+		layout.LoadClassicCatalogs( includePatch );
 		return layout;
+	}
+
+	void LoadClassicCatalogs( bool includePatch )
+	{
+		if ( files is null || InstallChunks.Count == 0 ) return;
+
+		// Pass 1: Load all base Data/*/cas.cat entries first
+		var pendingPatches = new List<(string Target, string Base, string Delta)>();
+		void ReadCat( string catPath, uint chunkIdx, bool isPatch )
+		{
+			if ( !files.FileExists( catPath ) ) return;
+			ReadOnlySpan<byte> bytes;
+			try { bytes = files.ReadAllBytes( catPath ); } catch { return; }
+			int off = 0;
+			if ( bytes.Length >= 0x22C )
+			{
+				uint magic = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.Slice( 0, 4 ) );
+				if ( magic is 0x01CED100 or 0x03CED100 ) off = 0x22C;
+			}
+			if ( off + 24 > bytes.Length ) return;
+			// Verify "NyanNyanNyanNyan"
+			if ( bytes[off] != (byte)'N' || bytes[off + 1] != (byte)'y' || bytes[off + 2] != (byte)'a' || bytes[off + 3] != (byte)'n' )
+				return;
+
+			int pos = off + 16;
+			uint entryCount = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.Slice( pos, 4 ) );
+			uint patchCount = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.Slice( pos + 4, 4 ) );
+			pos += 8;
+
+			for ( uint i = 0; i < entryCount && pos + 36 <= bytes.Length; i++ )
+			{
+				var sha = Convert.ToHexString( bytes.Slice( pos, 20 ) );
+				uint casOff = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.Slice( pos + 20, 4 ) );
+				uint casSz = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.Slice( pos + 24, 4 ) );
+				uint casIdx = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.Slice( pos + 32, 4 ) );
+				classicSha1Locations[sha] = new CasLocation( isPatch, chunkIdx, (ushort)casIdx, casOff, casSz );
+				pos += 36;
+			}
+
+			for ( uint i = 0; i < patchCount && pos + 60 <= bytes.Length; i++ )
+			{
+				var targetSha = Convert.ToHexString( bytes.Slice( pos, 20 ) );
+				var baseSha = Convert.ToHexString( bytes.Slice( pos + 20, 20 ) );
+				var deltaSha = Convert.ToHexString( bytes.Slice( pos + 40, 20 ) );
+				pendingPatches.Add( (targetSha, baseSha, deltaSha) );
+				pos += 60;
+			}
+		}
+
+		for ( int i = 0; i < InstallChunks.Count; i++ )
+		{
+			var c = InstallChunks[i];
+			foreach ( var root in DataRoots )
+				ReadCat( $"{root}/Win32/{c.Name}/cas.cat", c.PersistentIndex, isPatch: false );
+		}
+		if ( includePatch )
+		{
+			for ( int i = 0; i < InstallChunks.Count; i++ )
+			{
+				var c = InstallChunks[i];
+				foreach ( var root in PatchRoots )
+					ReadCat( $"{root}/Win32/{c.Name}/cas.cat", c.PersistentIndex, isPatch: true );
+			}
+		}
+
+		foreach ( var (target, baseSha, deltaSha) in pendingPatches )
+		{
+			if ( classicSha1Locations.TryGetValue( baseSha, out var baseLoc ) &&
+				classicSha1Locations.TryGetValue( deltaSha, out var deltaLoc ) )
+			{
+				classicSha1Deltas[target] = (baseLoc, deltaLoc);
+			}
+		}
 	}
 }
 
@@ -106,6 +245,8 @@ internal sealed class NativeAsset
 	public uint LogicalOffset;
 	public uint LogicalSize;
 	public CasLocation Location;
+	public bool HasDelta;
+	public CasLocation DeltaLocation;
 	public List<int> Bundles { get; } = [];
 }
 
@@ -316,6 +457,12 @@ internal static class TocReader
 			reader.Seek( 0 );
 
 		int start = reader.Position;
+		// Classic Frostbite 3 DbObject TOC (Mirror's Edge Catalyst, SWBF, BF1): starts with 0x82 (anonymous DbObject)
+		if ( start < tocBytes.Length && tocBytes[start] == 0x82 )
+		{
+			ProcessClassicDbToc( data, superbundleIndex, tocPath, tocBytes.Slice( start ), overlay );
+			return;
+		}
 		int bundleHashMapOffset = (int)reader.U32( true ) + start;
 		int bundleDataOffset = (int)reader.U32( true ) + start;
 		int bundleCount = reader.I32( true );
@@ -474,6 +621,140 @@ internal static class TocReader
 
 				int assetIndex = data.MergeAsset( asset, bundleIndex, overlay );
 				data.Bundles[bundleIndex].AssetIndices.Add( assetIndex );
+			}
+		}
+	}
+
+	static void ProcessClassicDbToc( FrostbiteData data, int superbundleIndex, string tocPath, ReadOnlySpan<byte> payload, bool overlay )
+	{
+		var tocDoc = DbCodec.Read( payload );
+		if ( tocDoc is null ) return;
+
+		// 1. Index top-level chunks (e.g. chunks0.toc)
+		if ( tocDoc.GetList( "chunks" ) is { } tocChunks )
+		{
+			foreach ( var entry in tocChunks.OfType<DbObject>() )
+			{
+				var id = entry.GetGuid( "id" );
+				var sha1 = entry.Find( "sha1" ) as byte[];
+				if ( id == Guid.Empty || sha1 is null ) continue;
+				if ( !data.Layout.TryResolveClassicSha1( sha1, out var loc, out var deltaLoc ) ) continue;
+
+				data.MergeAsset( new NativeAsset
+				{
+					Kind = AssetKind.Chunk,
+					Guid = id,
+					Name = id.ToString( "D" ),
+					Location = loc,
+					HasDelta = deltaLoc.HasValue,
+					DeltaLocation = deltaLoc ?? default
+				}, -1, overlay );
+			}
+		}
+
+		// 2. Index bundles from companion .sb file
+		var bundles = tocDoc.GetList( "bundles" );
+		if ( bundles is null || bundles.Count == 0 ) return;
+
+		var sbPath = Path.ChangeExtension( tocPath, ".sb" );
+		if ( !data.Files.FileExists( sbPath ) ) return;
+
+		foreach ( var bObj in bundles.OfType<DbObject>() )
+		{
+			if ( bObj.GetBool( "base" ) || bObj.GetBool( "delta" ) ) continue;
+			var id = bObj.GetString( "id" )?.ToLowerInvariant();
+			long offset = bObj.Find( "offset" ) is long ol ? ol : (bObj.Find( "offset" ) is int oi ? oi : 0L);
+			int size = bObj.Find( "size" ) is int si ? si : (bObj.Find( "size" ) is long sl ? (int)sl : 0);
+			if ( string.IsNullOrEmpty( id ) || size <= 0 ) continue;
+
+			byte[] sbBytes;
+			try { sbBytes = data.ReadSegment( sbPath, offset, size ); } catch { continue; }
+			if ( sbBytes.Length == 0 || sbBytes[0] != 0x82 ) continue;
+
+			DbObject bundleDoc;
+			try { bundleDoc = DbCodec.Read( sbBytes ); } catch { continue; }
+			if ( bundleDoc is null ) continue;
+
+			int bundleIndex = data.AddOrReplaceBundle( id, superbundleIndex, overlay );
+
+			if ( bundleDoc.GetList( "ebx" ) is { } ebxList )
+			{
+				foreach ( var e in ebxList.OfType<DbObject>() )
+				{
+					var name = e.GetString( "name" )?.ToLowerInvariant();
+					var sha1 = e.Find( "sha1" ) as byte[];
+					if ( string.IsNullOrEmpty( name ) || sha1 is null ) continue;
+					if ( !data.Layout.TryResolveClassicSha1( sha1, out var loc, out var deltaLoc ) ) continue;
+
+					ulong origSize = e.Find( "originalSize" ) is long osl ? (ulong)osl : e.GetUInt32( "originalSize" );
+					int idx = data.MergeAsset( new NativeAsset
+					{
+						Kind = AssetKind.Ebx,
+						Name = name,
+						OriginalSize = origSize,
+						Location = loc,
+						HasDelta = deltaLoc.HasValue,
+						DeltaLocation = deltaLoc ?? default
+					}, bundleIndex, overlay );
+					data.Bundles[bundleIndex].AssetIndices.Add( idx );
+				}
+			}
+
+			if ( bundleDoc.GetList( "res" ) is { } resList )
+			{
+				foreach ( var r in resList.OfType<DbObject>() )
+				{
+					var name = r.GetString( "name" )?.ToLowerInvariant();
+					var sha1 = r.Find( "sha1" ) as byte[];
+					if ( string.IsNullOrEmpty( name ) || sha1 is null ) continue;
+					if ( !data.Layout.TryResolveClassicSha1( sha1, out var loc, out var deltaLoc ) ) continue;
+
+					ulong origSize = r.Find( "originalSize" ) is long osl ? (ulong)osl : r.GetUInt32( "originalSize" );
+					uint resType = r.GetUInt32( "resType" );
+					ulong resRid = r.Find( "resRid" ) is long rl ? (ulong)rl : r.GetUInt32( "resRid" );
+					var resMeta = r.Find( "resMeta" ) as byte[];
+
+					int idx = data.MergeAsset( new NativeAsset
+					{
+						Kind = AssetKind.Resource,
+						Name = name,
+						OriginalSize = origSize,
+						ResourceType = resType,
+						ResourceId = resRid,
+						ResourceMeta = resMeta,
+						Location = loc,
+						HasDelta = deltaLoc.HasValue,
+						DeltaLocation = deltaLoc ?? default
+					}, bundleIndex, overlay );
+					data.Bundles[bundleIndex].AssetIndices.Add( idx );
+				}
+			}
+
+			if ( bundleDoc.GetList( "chunks" ) is { } chunkList )
+			{
+				foreach ( var c in chunkList.OfType<DbObject>() )
+				{
+					var cid = c.GetGuid( "id" );
+					var sha1 = c.Find( "sha1" ) as byte[];
+					if ( cid == Guid.Empty || sha1 is null ) continue;
+					if ( !data.Layout.TryResolveClassicSha1( sha1, out var loc, out var deltaLoc ) ) continue;
+
+					uint logOff = c.GetUInt32( "logicalOffset" );
+					uint logSz = c.GetUInt32( "logicalSize" );
+					int idx = data.MergeAsset( new NativeAsset
+					{
+						Kind = AssetKind.Chunk,
+						Guid = cid,
+						Name = cid.ToString( "D" ),
+						LogicalOffset = logOff,
+						LogicalSize = logSz,
+						OriginalSize = (logOff & 0xFFFFu) | logSz,
+						Location = loc,
+						HasDelta = deltaLoc.HasValue,
+						DeltaLocation = deltaLoc ?? default
+					}, bundleIndex, overlay );
+					data.Bundles[bundleIndex].AssetIndices.Add( idx );
+				}
 			}
 		}
 	}

@@ -1,6 +1,6 @@
 namespace Frostbite;
 
-internal sealed class MapLoader( string levelPrefix, string title, Func<string, bool> sublevelFilter = null, Vector3? defaultSpawn = null ) : SceneLoader<GameMount>
+internal sealed class MapLoader( string levelPrefix, string title, Func<string, bool> sublevelFilter = null, Vector3? defaultSpawn = null, BBox? spatialBounds = null ) : SceneLoader<GameMount>
 {
 	public override string Title => title;
 
@@ -11,6 +11,13 @@ internal sealed class MapLoader( string levelPrefix, string title, Func<string, 
 
 	protected override void BuildScene()
 	{
+		Host.Materials.PreloadLevelDepots( levelPrefix );
+		var mapToken = levelPrefix.TrimEnd( '/' );
+		int tokenSlash = mapToken.LastIndexOf( '/' );
+		if ( tokenSlash >= 0 ) mapToken = mapToken[(tokenSlash + 1)..];
+		var (biomeAlbedo, biomeNormal) = TerrainResource.FindTerrainMaterialTextures( Host.Data, mapToken );
+		Host.Materials.SetLevelTerrainFallback( biomeAlbedo, biomeNormal );
+
 		var level = Host.Levels.Crawl( levelPrefix, title, sublevelFilter );
 		var geometry = new StaticGeometry();
 
@@ -31,7 +38,17 @@ internal sealed class MapLoader( string levelPrefix, string title, Func<string, 
 					{
 						var chunk = Host.Data.FindChunk( guid );
 						return chunk is null ? null : Host.Data.ReadAsset( chunk );
-					} );
+					}, resourceMeta: meshRes.ResourceMeta );
+
+					EbxDocument meshEbxDoc = null;
+					if ( Host.Data.Layout.HasClassicCatalogs )
+					{
+						var meshEbx = Host.Data.FindEbx( meshName );
+						if ( meshEbx is not null )
+						{
+							try { meshEbxDoc = EbxDocument.Read( Host.Data.ReadAsset( meshEbx ) ); } catch { }
+						}
+					}
 
 					foreach ( var section in meshSet.Sections )
 					{
@@ -39,7 +56,7 @@ internal sealed class MapLoader( string levelPrefix, string title, Func<string, 
 						var verts = Geometry.BuildRigidVertices( section );
 						var bounds = Geometry.ComputeBounds( verts );
 						var part = new StaticGeometry.Part( verts, section.Indices, bounds );
-						var matData = Host.Materials.Resolve( meshRes, section.MaterialKey, section.Name );
+						var matData = Host.Materials.Resolve( meshRes, section.MaterialKey, section.Name, meshEbxDoc, section.MaterialIndex );
 						var mat = Host.GetOrCreateMaterial( matData );
 						list.Add( (part, mat, !matData.Translucent) );
 					}
@@ -58,11 +75,12 @@ internal sealed class MapLoader( string levelPrefix, string title, Func<string, 
 		// 1. Add all placed static world meshes
 		foreach ( var placement in level.Placements )
 		{
-			var parts = GetMeshParts( placement.MeshName );
-			if ( parts.Count == 0 ) continue;
 			if ( !placement.WorldMatrix.TryDecompose( out var tf ) ) continue;
 			if ( !float.IsFinite( tf.Position.x ) || !float.IsFinite( tf.Position.y ) || !float.IsFinite( tf.Position.z ) ) continue;
 			if ( tf.Position.Length > 2_000_000f || tf.Scale.Length > 500f ) continue;
+			if ( spatialBounds.HasValue && !spatialBounds.Value.Contains( tf.Position ) ) continue;
+			var parts = GetMeshParts( placement.MeshName );
+			if ( parts.Count == 0 ) continue;
 
 			foreach ( var (part, mat, shadows) in parts )
 			{
@@ -74,6 +92,31 @@ internal sealed class MapLoader( string levelPrefix, string title, Func<string, 
 				placementXs.Add( tf.Position.x );
 				placementYs.Add( tf.Position.y );
 				placementZs.Add( tf.Position.z );
+			}
+		}
+
+		// 1b. Add native Frostbite heightfield terrain (e.g. Battlefield 6 TerrainStreamingTree 0x22FE8AC8)
+		int terrainTilesAdded = 0;
+		var terrain = TerrainResource.TryReadForLevel( Host.Data, levelPrefix );
+		if ( terrain is not null && terrain.Tiles.Count > 0 )
+		{
+			var terrainMatData = new ResolvedMaterialData
+			{
+				Key = 0x5445525241494E00ul ^ (ulong)levelPrefix.GetHashCode(),
+				Name = $"{title}_terrain",
+				AlbedoTexture = terrain.AlbedoTexture,
+				NormalTexture = terrain.NormalTexture,
+				MainColor = terrain.AlbedoTexture is not null ? Color.White : new Color( 0.54f, 0.48f, 0.39f, 1f ),
+				Roughness = 0.88f,
+				Metalness = 0.0f
+			};
+			var terrainMat = Host.GetOrCreateMaterial( terrainMatData );
+			foreach ( var tile in terrain.Tiles )
+			{
+				var part = new StaticGeometry.Part( tile.Vertices, tile.Indices, tile.Bounds );
+				geometry.Add( part, Transform.Zero, terrainMat, false );
+				geometry.AddCollisionMesh( tile.CollisionVertices, tile.CollisionIndices, Transform.Zero );
+				terrainTilesAdded++;
 			}
 		}
 
@@ -99,8 +142,10 @@ internal sealed class MapLoader( string levelPrefix, string title, Func<string, 
 		{
 			foreach ( var placement in level.Placements )
 			{
+				if ( !placement.WorldMatrix.TryDecompose( out var tf ) ) continue;
+				if ( spatialBounds.HasValue && !spatialBounds.Value.Contains( tf.Position ) ) continue;
 				var parts = GetMeshParts( placement.MeshName );
-				if ( parts.Count == 0 || !placement.WorldMatrix.TryDecompose( out var tf ) ) continue;
+				if ( parts.Count == 0 ) continue;
 				foreach ( var (part, _, _) in parts )
 				{
 					if ( part.Indices.Length > 12000 ) continue;
@@ -156,30 +201,53 @@ internal sealed class MapLoader( string levelPrefix, string title, Func<string, 
 	{
 		var env = new GameObject( true, "Environment" );
 
-		// Sun directional light (bright golden-hour California skate light)
+		// Sun directional light
 		var sunGo = new GameObject( true, "Sun" )
 		{
 			Parent = env,
-			WorldRotation = new Angles( 52, 135, 0 ).ToRotation()
+			WorldRotation = new Angles( 48, 135, 0 ).ToRotation()
 		};
 		var sun = sunGo.AddComponent<DirectionalLight>();
-		sun.LightColor = new Color( 1.0f, 0.96f, 0.88f );
-		sun.SkyColor = new Color( 0.45f, 0.65f, 0.92f ) * 0.65f;
+		sun.LightColor = new Color( 1.0f, 0.94f, 0.84f ) * 1.15f;
+		sun.SkyColor = new Color( 0.42f, 0.58f, 0.82f ) * 0.45f;
 		sun.Shadows = true;
 
-		// Skybox using Skate's daylight panorama
+		// Skybox using the level's native panoramic skybox (BF6 *panoramicsky*) or Skate's daylight panorama
 		var skyGo = new GameObject( true, "Sky" ) { Parent = env };
 		var sky = skyGo.AddComponent<SkyBox2D>();
-		sky.SkyIndirectLighting = false;
-		var skyMat = GetOrCreateSkyMaterial( "common/textures/panoramas/dingopano_bamday" );
+		sky.SkyIndirectLighting = true;
+		var skyTexName = FindLevelSkyTexture() ?? "common/textures/panoramas/dingopano_bamday";
+		var skyMat = GetOrCreateSkyMaterial( skyTexName );
 		if ( skyMat is not null )
 		{
 			sky.SkyMaterial = skyMat;
 		}
 
-		// Warm sunlit ambient fill light
+		// Subtle ambient fill light (sky IBL carries primary indirect reflections for BF6 PBR metals)
 		var ambient = skyGo.AddComponent<AmbientLight>();
-		ambient.Color = new Color( 0.42f, 0.50f, 0.62f );
+		ambient.Color = new Color( 0.14f, 0.16f, 0.20f );
+	}
+
+	string FindLevelSkyTexture()
+	{
+		var mapToken = levelPrefix.TrimEnd( '/' );
+		int lastSlash = mapToken.LastIndexOf( '/' );
+		if ( lastSlash >= 0 ) mapToken = mapToken[(lastSlash + 1)..];
+		if ( string.IsNullOrEmpty( mapToken ) ) return null;
+
+		string best = null;
+		int bestScore = int.MinValue;
+		foreach ( var tex in Host.Data.AllResourcesOfType( TextureResource.ResourceTypeHash ) )
+		{
+			if ( !tex.Name.Contains( mapToken, StringComparison.OrdinalIgnoreCase ) ) continue;
+			var nl = tex.Name.ToLowerInvariant();
+			if ( !nl.Contains( "panoramicsky" ) && !nl.Contains( "panorama" ) ) continue;
+			int score = nl.Contains( "panoramicsky" ) ? 50 : 10;
+			if ( nl.Contains( "winter" ) || nl.Contains( "night" ) ) score -= 25;
+			if ( nl.Contains( "day" ) || nl.Contains( "sunset" ) || nl.Contains( "clear" ) || nl.Contains( "srgb" ) ) score += 15;
+			if ( score > bestScore ) { bestScore = score; best = tex.Name; }
+		}
+		return best;
 	}
 
 	Material GetOrCreateSkyMaterial( string texName )

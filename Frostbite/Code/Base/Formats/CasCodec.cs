@@ -85,4 +85,113 @@ internal static class CasCodec
 
 		return output.ToArray();
 	}
+
+	/// <summary>Applies a classic Frostbite 3 CAS delta patch stream onto a decoded base asset buffer.</summary>
+	public static byte[] ApplyDelta( ReadOnlySpan<byte> baseEncoded, ReadOnlySpan<byte> deltaEncoded )
+	{
+		var output = new MemoryStream( baseEncoded.Length );
+		int bp = 0;
+		int dp = 0;
+
+		static byte[] DecodeSingleBlock( ReadOnlySpan<byte> src, ref int pos )
+		{
+			if ( pos + 8 > src.Length ) return [];
+			uint decHdr = BinaryPrimitives.ReadUInt32BigEndian( src.Slice( pos, 4 ) );
+			ushort cf = BinaryPrimitives.ReadUInt16LittleEndian( src.Slice( pos + 4, 2 ) );
+			int enc = BinaryPrimitives.ReadUInt16BigEndian( src.Slice( pos + 6, 2 ) );
+			enc += ((cf >> 8) & 0x0F) << 16;
+			int total = 8 + enc;
+			if ( pos + total > src.Length ) { pos = src.Length; return []; }
+			var slice = src.Slice( pos, total );
+			pos += total;
+			return Decode( slice, (int)(decHdr & 0x00FFFFFFu) );
+		}
+
+		while ( dp + 4 <= deltaEncoded.Length )
+		{
+			uint header = BinaryPrimitives.ReadUInt32BigEndian( deltaEncoded.Slice( dp, 4 ) );
+			int type = (int)(header >> 28);
+			int a = (int)((header >> 14) & 0x3FFFu);
+			int b = (int)(header & 0x3FFFu);
+			dp += 4;
+
+			if ( type == 0 )
+			{
+				// Copy 'a' full blocks from base, then skip 'b' blocks from base
+				for ( int i = 0; i < a; i++ )
+				{
+					var blk = DecodeSingleBlock( baseEncoded, ref bp );
+					output.Write( blk );
+				}
+				for ( int i = 0; i < b; i++ )
+					DecodeSingleBlock( baseEncoded, ref bp );
+			}
+			else if ( type == 1 )
+			{
+				// Patch 1 base block with 'a' inline operations
+				var baseBlk = DecodeSingleBlock( baseEncoded, ref bp );
+				int off = 0;
+				for ( int i = 0; i < a && dp + 4 <= deltaEncoded.Length; i++ )
+				{
+					ushort baseOff = BinaryPrimitives.ReadUInt16BigEndian( deltaEncoded.Slice( dp, 2 ) );
+					ushort delLen = BinaryPrimitives.ReadUInt16BigEndian( deltaEncoded.Slice( dp + 2, 2 ) );
+					dp += 4;
+					if ( baseOff > off && baseOff <= baseBlk.Length )
+						output.Write( baseBlk, off, baseOff - off );
+					off = Math.Min( baseBlk.Length, baseOff + delLen );
+					var ins = DecodeSingleBlock( deltaEncoded, ref dp );
+					output.Write( ins );
+				}
+				if ( off < baseBlk.Length )
+					output.Write( baseBlk, off, baseBlk.Length - off );
+			}
+			else if ( type == 2 )
+			{
+				// Patch 1 base block with single-byte/short raw inline edits
+				var baseBlk = DecodeSingleBlock( baseEncoded, ref bp );
+				int endDp = dp + a;
+				int off = 0;
+				while ( dp + 4 <= endDp && dp + 4 <= deltaEncoded.Length )
+				{
+					ushort baseOff = BinaryPrimitives.ReadUInt16BigEndian( deltaEncoded.Slice( dp, 2 ) );
+					byte delLen = deltaEncoded[dp + 2];
+					byte addLen = deltaEncoded[dp + 3];
+					dp += 4;
+					if ( baseOff > off && baseOff <= baseBlk.Length )
+						output.Write( baseBlk, off, baseOff - off );
+					off = Math.Min( baseBlk.Length, baseOff + delLen );
+					if ( dp + addLen <= deltaEncoded.Length )
+					{
+						output.Write( deltaEncoded.Slice( dp, addLen ) );
+						dp += addLen;
+					}
+				}
+				if ( off < baseBlk.Length )
+					output.Write( baseBlk, off, baseBlk.Length - off );
+				dp = Math.Max( dp, endDp );
+			}
+			else if ( type == 3 )
+			{
+				// Insert 'a' new blocks from delta stream
+				for ( int i = 0; i < a; i++ )
+				{
+					var blk = DecodeSingleBlock( deltaEncoded, ref dp );
+					output.Write( blk );
+				}
+			}
+			else
+			{
+				break;
+			}
+		}
+
+		// Append any remaining base blocks
+		while ( bp + 8 <= baseEncoded.Length )
+		{
+			var blk = DecodeSingleBlock( baseEncoded, ref bp );
+			output.Write( blk );
+		}
+
+		return output.ToArray();
+	}
 }

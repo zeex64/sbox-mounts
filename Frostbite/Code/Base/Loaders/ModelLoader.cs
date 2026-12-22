@@ -9,7 +9,7 @@ internal sealed class ModelLoader( NativeAsset meshResource, NativeAsset meshEbx
 		{
 			var chunk = Host.Data.FindChunk( guid );
 			return chunk is null ? null : Host.Data.ReadAsset( chunk );
-		} );
+		}, resourceMeta: meshResource.ResourceMeta );
 
 		EbxDocument ebxDoc = null;
 		if ( meshEbx is not null )
@@ -18,65 +18,54 @@ internal sealed class ModelLoader( NativeAsset meshResource, NativeAsset meshEbx
 		}
 
 		var builder = Model.Builder.WithName( Path );
-		bool isSkinned = meshSet.Kind == FrostbiteMeshKind.Skinned &&
+		bool hasSkinStreams = meshSet.Kind == FrostbiteMeshKind.Skinned &&
 			meshSet.Sections.Any( s => s.BoneIndices is not null && s.BoneWeights is not null );
 
-		SkeletonResource skeleton = null;
+		SkeletonResource skeleton = hasSkinStreams ? Host.ResolveSkeletonForMesh( meshResource.Name, ebxDoc ) : null;
+		bool isSkinned = hasSkinStreams && skeleton is not null && skeleton.Bones.Count > 0;
 		Dictionary<ushort, byte> boneRemap = null;
 		int finalBoneCount = 0;
 
 		if ( isSkinned )
 		{
-			skeleton = Host.ResolveSkeletonForMesh( meshResource.Name, ebxDoc );
-			if ( skeleton is not null && skeleton.Bones.Count > 0 )
+			// s&box supports up to 256 bones in Byte4 BlendIndices; if skeleton > 255 bones,
+			// remap only the bones actually referenced by this mesh (+ their ancestors) cleanly!
+			if ( skeleton.Bones.Count <= 255 )
 			{
-				// s&box supports up to 256 bones in Byte4 BlendIndices; if skeleton > 255 bones,
-				// remap only the bones actually referenced by this mesh (+ their ancestors) cleanly!
-				if ( skeleton.Bones.Count <= 255 )
+				foreach ( var b in skeleton.Bones )
 				{
-					foreach ( var b in skeleton.Bones )
-					{
-						var parentName = b.Parent >= 0 ? skeleton.Bones[b.Parent].Name : null;
-						builder.AddBone( b.Name, b.ModelPose.Position, b.ModelPose.Rotation, parentName );
-					}
-					finalBoneCount = skeleton.Bones.Count;
+					var parentName = b.Parent >= 0 ? skeleton.Bones[b.Parent].Name : null;
+					builder.AddBone( b.Name, b.ModelPose.Position, b.ModelPose.Rotation, parentName );
 				}
-				else
-				{
-					var needed = new SortedSet<int> { 0 };
-					foreach ( var sec in meshSet.Sections )
-					{
-						if ( sec.BoneIndices is null || sec.BoneWeights is null ) continue;
-						for ( int i = 0; i < sec.BoneIndices.Length; i++ )
-						{
-							if ( sec.BoneWeights[i] == 0 ) continue;
-							int b = sec.BoneIndices[i];
-							while ( b >= 0 && b < skeleton.Bones.Count && needed.Add( b ) )
-								b = skeleton.Bones[b].Parent;
-						}
-					}
-
-					boneRemap = new Dictionary<ushort, byte>( needed.Count );
-					var addedNames = new Dictionary<int, string>( needed.Count );
-					foreach ( int origIdx in needed )
-					{
-						if ( finalBoneCount >= 255 ) break;
-						var b = skeleton.Bones[origIdx];
-						string parentName = b.Parent >= 0 && addedNames.TryGetValue( b.Parent, out var pn ) ? pn : null;
-						builder.AddBone( b.Name, b.ModelPose.Position, b.ModelPose.Rotation, parentName );
-						boneRemap[(ushort)origIdx] = (byte)finalBoneCount;
-						addedNames[origIdx] = b.Name;
-						finalBoneCount++;
-					}
-				}
+				finalBoneCount = skeleton.Bones.Count;
 			}
 			else
 			{
-				// Fallback flat skeleton when no SkeletonAsset is linked
-				int maxBone = Math.Clamp( meshSet.BoneCount, 1, 255 );
-				for ( int b = 0; b < maxBone; b++ )
-					builder.AddBone( b == 0 ? "root" : $"bone_{b}", Vector3.Zero, Rotation.Identity, b == 0 ? null : "root" );
-				finalBoneCount = maxBone;
+				var needed = new SortedSet<int> { 0 };
+				foreach ( var sec in meshSet.Sections )
+				{
+					if ( sec.BoneIndices is null || sec.BoneWeights is null ) continue;
+					for ( int i = 0; i < sec.BoneIndices.Length; i++ )
+					{
+						if ( sec.BoneWeights[i] == 0 ) continue;
+						int b = sec.BoneIndices[i];
+						while ( b >= 0 && b < skeleton.Bones.Count && needed.Add( b ) )
+							b = skeleton.Bones[b].Parent;
+					}
+				}
+
+				boneRemap = new Dictionary<ushort, byte>( needed.Count );
+				var addedNames = new Dictionary<int, string>( needed.Count );
+				foreach ( int origIdx in needed )
+				{
+					if ( finalBoneCount >= 255 ) break;
+					var b = skeleton.Bones[origIdx];
+					string parentName = b.Parent >= 0 && addedNames.TryGetValue( b.Parent, out var pn ) ? pn : null;
+					builder.AddBone( b.Name, b.ModelPose.Position, b.ModelPose.Rotation, parentName );
+					boneRemap[(ushort)origIdx] = (byte)finalBoneCount;
+					addedNames[origIdx] = b.Name;
+					finalBoneCount++;
+				}
 			}
 		}
 
@@ -93,7 +82,7 @@ internal sealed class ModelLoader( NativeAsset meshResource, NativeAsset meshEbx
 		{
 			if ( section.DepthOnly || section.ShadowOnly || section.Indices.Length < 3 ) continue;
 
-			var matData = Host.Materials.Resolve( meshResource, section.MaterialKey, section.Name, ebxDoc );
+			var matData = Host.Materials.Resolve( meshResource, section.MaterialKey, section.Name, ebxDoc, section.MaterialIndex );
 			var material = Host.GetOrCreateMaterial( matData );
 
 			var mesh = new Mesh( material );
@@ -126,7 +115,7 @@ internal sealed class ModelLoader( NativeAsset meshResource, NativeAsset meshEbx
 			foreach ( var section in meshSet.Sections )
 			{
 				if ( section.Indices.Length < 3 ) continue;
-				var matData = Host.Materials.Resolve( meshResource, section.MaterialKey, section.Name, ebxDoc );
+				var matData = Host.Materials.Resolve( meshResource, section.MaterialKey, section.Name, ebxDoc, section.MaterialIndex );
 				var material = Host.GetOrCreateMaterial( matData );
 				var verts = Geometry.BuildRigidVertices( section );
 				var mesh = new Mesh( material ) { Bounds = Geometry.ComputeBounds( verts ) };

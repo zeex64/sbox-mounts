@@ -11,7 +11,8 @@
   "PackageReferences": [],
   "EditorReferences": null,
   "Mounts": [
-    "skate"
+    "skate",
+    "bf6"
   ],
   "IsStandaloneOnly": false,
   "AI": {

@@ -106,13 +106,41 @@ public abstract class GameMount : BaseGameMount
 	{
 		foreach ( var texName in texturesByName.Keys )
 		{
-			if ( !texName.StartsWith( "world/materials/", StringComparison.OrdinalIgnoreCase ) ) continue;
-			if ( !texName.EndsWith( "_c", StringComparison.OrdinalIgnoreCase ) ) continue;
+			string stem;
+			string relative;
+			if ( texName.StartsWith( "world/materials/", StringComparison.OrdinalIgnoreCase ) &&
+				texName.EndsWith( "_c", StringComparison.OrdinalIgnoreCase ) )
+			{
+				stem = texName[..^2];
+				relative = stem["world/materials/".Length..];
+			}
+			else if ( texName.StartsWith( "common/environment/textures/", StringComparison.OrdinalIgnoreCase ) &&
+				texName.EndsWith( "_cs", StringComparison.OrdinalIgnoreCase ) &&
+				!texName.Contains( "array", StringComparison.OrdinalIgnoreCase ) )
+			{
+				stem = texName[..^3];
+				relative = stem["common/environment/textures/".Length..];
+			}
+			else if ( texName.StartsWith( "textures/", StringComparison.OrdinalIgnoreCase ) &&
+				(texName.EndsWith( "_d", StringComparison.OrdinalIgnoreCase ) || texName.EndsWith( "_dao", StringComparison.OrdinalIgnoreCase )) &&
+				!texName.Contains( "array", StringComparison.OrdinalIgnoreCase ) )
+			{
+				stem = texName.EndsWith( "_dao", StringComparison.OrdinalIgnoreCase ) ? texName[..^4] : texName[..^2];
+				relative = stem["textures/".Length..];
+			}
+			else
+			{
+				continue;
+			}
 
-			var stem = texName[..^2];
 			var normal = texturesByName.ContainsKey( stem + "_ny" ) ? stem + "_ny"
+				: texturesByName.ContainsKey( stem + "_nmt" ) ? stem + "_nmt"
+				: texturesByName.ContainsKey( stem + "_nsm" ) ? stem + "_nsm"
+				: texturesByName.ContainsKey( stem + "_nm" ) ? stem + "_nm"
+				: texturesByName.ContainsKey( stem + "_nrs" ) ? stem + "_nrs"
 				: texturesByName.ContainsKey( stem + "_n" ) ? stem + "_n" : null;
-			var mask = texturesByName.ContainsKey( stem + "_msk" ) ? stem + "_msk" : null;
+			var mask = texturesByName.ContainsKey( stem + "_msk" ) ? stem + "_msk"
+				: texturesByName.ContainsKey( stem + "_rsm" ) ? stem + "_rsm" : null;
 			var opacity = texturesByName.ContainsKey( stem + "_osk" ) ? stem + "_osk" : null;
 
 			var data = new ResolvedMaterialData
@@ -126,7 +154,7 @@ public abstract class GameMount : BaseGameMount
 				TwoSided = opacity is not null
 			};
 
-			var matPath = MakeUniquePath( usedPaths, "materials", stem["world/materials/".Length..] );
+			var matPath = MakeUniquePath( usedPaths, "materials", relative );
 			context.Add( ResourceType.Material, matPath, new MaterialLoader( data ) );
 		}
 	}
@@ -153,13 +181,14 @@ public abstract class GameMount : BaseGameMount
 
 	internal Material GetOrCreateMaterial( ResolvedMaterialData data )
 	{
-		// Deduplicate materials by their actual texture bindings and flags so AggregateRenderer
-		// batches all instances sharing the same textures into a single draw call!
-		var cacheKey = $"{data.AlbedoTexture}|{data.NormalTexture}|{data.MaskTexture}|{data.OpacityTexture}|{data.EmissiveTexture}|{(data.AlphaTest ? 1 : 0)}|{(data.Translucent ? 1 : 0)}|{(data.TwoSided ? 1 : 0)}|{data.MainColor.r:F2},{data.MainColor.g:F2},{data.MainColor.b:F2}|{data.Roughness:F2}|{data.Metalness:F2}";
+		// Deduplicate materials by their actual texture bindings, tints, UVs, and flags so AggregateRenderer
+		// batches all instances sharing identical appearance into a single draw call!
+		var cacheKey = $"{data.AlbedoTexture}|{data.NormalTexture}|{data.MaskTexture}|{data.WoTexture}|{data.OpacityTexture}|{data.OcclusionTexture}|{data.EmissiveTexture}|{(data.AlphaTest ? 1 : 0)}|{(data.Translucent ? 1 : 0)}|{(data.TwoSided ? 1 : 0)}|{(data.UseFresnelGlass ? 1 : 0)}|{(data.IsFoliage ? 1 : 0)}|{data.MainColor.r:F2},{data.MainColor.g:F2},{data.MainColor.b:F2},{data.MainColor.a:F2}|{data.TintColor.x:F2},{data.TintColor.y:F2},{data.TintColor.z:F2}|{data.EmissiveColor.x:F2},{data.EmissiveColor.y:F2},{data.EmissiveColor.z:F2}|{data.UvScale.x:F2},{data.UvScale.y:F2}|{data.Roughness:F2}|{data.Metalness:F2}";
 		if ( materialInstanceCache.TryGetValue( cacheKey, out var cached ) )
 			return cached;
 
-		var matPath = $"mount://{Ident}/materials/{SanitizePath( data.Name )}_{data.Key:x}.vmat";
+		var keyTag = data.Key != 0 ? $"{data.Key:x}" : $"{(uint)cacheKey.GetHashCode():x8}";
+		var matPath = $"mount://{Ident}/materials/{SanitizePath( data.Name )}_{keyTag}.vmat";
 		var mat = CreateMaterial( matPath, data );
 		materialInstanceCache[cacheKey] = mat;
 		return mat;

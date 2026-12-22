@@ -37,16 +37,17 @@ internal sealed class TextureResource
 
 	public static TextureResource Read( ReadOnlySpan<byte> header, ReadOnlySpan<byte> metadata )
 	{
-		if ( header.Length is not (144 or 180) )
+		if ( header.Length is not (128 or 144 or 180) )
 			throw new InvalidDataException( $"Unsupported Frostbite texture header length {header.Length}." );
 		if ( metadata.Length < 8 )
 			throw new InvalidDataException( "Truncated texture resource metadata." );
 
 		var meta = new BinaryReaderEx( metadata );
 		uint version = meta.U32();
-		if ( version is < 11 or > 13 )
+		if ( version is < 9 or > 13 )
 			throw new NotSupportedException( $"Unsupported Frostbite texture resource version {version}." );
 
+		bool compact = header.Length == 128;
 		bool extended = header.Length == 180;
 		var reader = new BinaryReaderEx( header );
 		reader.Skip( 8 );
@@ -60,7 +61,7 @@ internal sealed class TextureResource
 		int slices = reader.U16();
 		int mipCount = reader.U8();
 		int firstMip = reader.U8();
-		reader.Skip( extended ? 8 : 4 );
+		if ( !compact ) reader.Skip( extended ? 8 : 4 );
 		var chunkId = reader.ReadGuid();
 
 		var mipSizes = new uint[15];
