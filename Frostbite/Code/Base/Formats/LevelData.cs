@@ -165,8 +165,9 @@ internal sealed class LevelCrawler
 				n.Contains( "_tod_" ) || n.Contains( "tod_" ) || n.Contains( "shaderstate" ) ||
 				n.Contains( "_predestruction" ) || n.Contains( "/occ_" ) || n.Contains( "/occluder" ) ||
 				n.Contains( "/pathfinding" ) || n.Contains( "/collision" ) || n.Contains( "/sound" ) ||
-				n.Contains( "/ui" ) || n.Contains( "/fx_" ) || n.Contains( "/backdrop" ) || n.Contains( "_backdrop" ) ||
-				n.Contains( "/winter_" ) || n.EndsWith( "_winter" ) || n.Contains( "_oob" ) || n.Contains( "/bd_" ) ||
+				n.Contains( "/ui" ) || n.Contains( "/fx_" ) ||
+				(!data.Layout.HasClassicCatalogs && (n.Contains( "/backdrop" ) || n.Contains( "_backdrop" ) || n.Contains( "/bd_" ))) ||
+				n.Contains( "/winter_" ) || n.EndsWith( "_winter" ) || n.Contains( "_oob" ) ||
 				n.Contains( "visualenvironments" ) || n.Contains( "_logic" ) || n.Contains( "_flow" ) ||
 				n.Contains( "_sound" ) || n.Contains( "_audio" ) || n.Contains( "_objectives" ) ||
 				n.Contains( "_collectibles" ) || n.Contains( "_ambient" ) || n.Contains( "_fx" ) )
@@ -352,17 +353,19 @@ internal sealed class LevelCrawler
 		}
 	}
 
-	static bool IsIgnoredBlueprint( string bpName )
+	bool IsIgnoredBlueprint( string bpName )
 	{
 		if ( string.IsNullOrEmpty( bpName ) ) return true;
+		bool isClassic = data.Layout.HasClassicCatalogs;
 		return bpName.Contains( "_debug_" ) || bpName.Contains( "autotest" ) || bpName.Contains( "lighting" ) ||
 			bpName.Contains( "/fx/" ) || bpName.StartsWith( "fx/" ) || bpName.Contains( "/fx_" ) ||
 			bpName.Contains( "sound/" ) || bpName.Contains( "audio/" ) || bpName.Contains( "logicprefabs/" ) ||
 			bpName.Contains( "editormarker" ) || bpName.Contains( "decalvol_" ) || bpName.Contains( "occluder" ) ||
 			bpName.Contains( "capturepoint" ) || bpName.Contains( "telemetry" ) || bpName.Contains( "_predestruction" ) ||
 			bpName.Contains( "destructionvolume" ) || bpName.Contains( "affector_" ) ||
-			bpName.Contains( "/backdrop" ) || bpName.Contains( "_backdrop" ) ||
-			bpName.Contains( "/bd_" ) || bpName.Contains( "_bd_" ) || bpName.Contains( "_oob" ) ||
+			(!isClassic && (bpName.Contains( "/backdrop" ) || bpName.Contains( "_backdrop" ) ||
+				bpName.Contains( "/bd_" ) || bpName.Contains( "_bd_" ))) ||
+			bpName.Contains( "_oob" ) ||
 			bpName.Contains( "smokeplume" ) || bpName.Contains( "ob_fx_" ) || bpName.Contains( "ambwar" ) ||
 			bpName.Contains( "skydome" ) || bpName.Contains( "cloudplane" ) || bpName.Contains( "fogvolume" ) ||
 			bpName.Contains( "releaseclouds" ) || bpName.Contains( "fx_cityfog" ) || bpName.Contains( "cityfog" ) ||

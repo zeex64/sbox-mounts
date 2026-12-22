@@ -175,6 +175,12 @@ internal static class CasCodec
 					for ( int i = 0; i < arg; i++ )
 						output.Write( DecodeSingleBlock( deltaEncoded, ref dp ) );
 				}
+				else if ( type == 4 )
+				{
+					// Skip arg blocks from base stream
+					for ( int i = 0; i < arg; i++ )
+						DecodeSingleBlock( baseEncoded, ref bp );
+				}
 				else
 				{
 					break;
