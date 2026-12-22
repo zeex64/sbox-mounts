@@ -4,7 +4,15 @@ using System.Text;
 namespace Frostbite;
 
 internal readonly record struct LevelMeshPlacement( string MeshName, Matrix4x4 WorldMatrix, bool CastShadows = true );
-internal readonly record struct LevelLightData( Vector3 Position, Color Color, float Radius, float Intensity );
+internal readonly record struct LevelLightData(
+	Vector3 Position,
+	Vector3 Forward,
+	Color Color,
+	float Radius,
+	float Intensity,
+	bool IsSpot = false,
+	float ConeInner = 25f,
+	float ConeOuter = 48f );
 
 internal sealed class ParsedLevel
 {
@@ -196,6 +204,12 @@ internal sealed class LevelCrawler
 		foreach ( var name in levelEbxNames )
 		{
 			CrawlDocument( name, Matrix4x4.Identity, result, visitedEbx, seenPhysics, depth: 0 );
+		}
+
+		// Classic Frostbite 3 (Mirror's Edge Catalyst): extract native PBR sphere/spot/rect lights from lighting layers
+		if ( data.Layout.HasClassicCatalogs )
+		{
+			CollectClassicLights( prefix, sublevelFilter, result );
 		}
 
 		// Also collect any staticmodelgroup.physics resources directly under matching sublevels
@@ -724,6 +738,62 @@ internal sealed class LevelCrawler
 		}
 
 		return filled > 0 ? transforms : null;
+	}
+
+	void CollectClassicLights( string prefix, Func<string, bool> sublevelFilter, ParsedLevel result )
+	{
+		foreach ( var ebx in data.AllEbx() )
+		{
+			var n = ebx.Name;
+			if ( !n.StartsWith( prefix, StringComparison.OrdinalIgnoreCase ) ) continue;
+			if ( n.Contains( "networkregistry" ) || n.Contains( "meshvariation" ) || n.Contains( "visualenvironments" ) ||
+				n.Contains( "colorcubes" ) || n.Contains( "baubledestruction" ) || n.Contains( "postraid" ) || n.Contains( "cityalert" ) )
+				continue;
+			if ( !n.Contains( "lighting", StringComparison.OrdinalIgnoreCase ) &&
+				!n.Contains( "/trainstation", StringComparison.OrdinalIgnoreCase ) &&
+				!n.Contains( "/benefactor", StringComparison.OrdinalIgnoreCase ) )
+				continue;
+			if ( sublevelFilter is not null && !n.Contains( "/lighting/", StringComparison.OrdinalIgnoreCase ) && !sublevelFilter( n ) )
+				continue;
+
+			var doc = LoadClassicDoc( n );
+			if ( doc is null ) continue;
+
+			foreach ( var inst in doc.Instances )
+			{
+				var tn = inst.TypeName;
+				if ( tn is null || inst.Object is null ) continue;
+				bool isSphere = tn.Equals( "PbrSphereLightEntityData", StringComparison.OrdinalIgnoreCase );
+				bool isSpot = tn.Equals( "PbrSpotLightEntityData", StringComparison.OrdinalIgnoreCase );
+				bool isRect = tn.Equals( "PbrRectangularLightEntityData", StringComparison.OrdinalIgnoreCase );
+				if ( !isSphere && !isSpot && !isRect ) continue;
+
+				var obj = inst.Object;
+				if ( !obj.GetBool( "AffectDiffuse", true ) ) continue;
+				float rawIntensity = obj.GetFloat( "Intensity", 0f );
+				if ( !float.IsFinite( rawIntensity ) || rawIntensity <= 1f ) continue;
+
+				var m = obj.GetLinearTransform( "Transform" );
+				if ( !m.TryDecompose( out var tf ) ) continue;
+				if ( !float.IsFinite( tf.Position.x ) || !float.IsFinite( tf.Position.y ) || !float.IsFinite( tf.Position.z ) ) continue;
+				if ( tf.Position.Length < 1f || tf.Position.Length > 2_000_000f ) continue;
+
+				var colVec = obj.GetVec3( "Color", new Vector3( 1f, 1f, 1f ) );
+				float maxC = MathF.Max( colVec.x, MathF.Max( colVec.y, colVec.z ) );
+				if ( maxC <= 0.01f ) continue;
+				var col = new Color( Math.Clamp( colVec.x / maxC, 0f, 1f ), Math.Clamp( colVec.y / maxC, 0f, 1f ), Math.Clamp( colVec.z / maxC, 0f, 1f ), 1f );
+
+				float attenMeters = obj.GetFloat( "AttenuationRadius", 10f );
+				float radius = Math.Clamp( attenMeters * 39.3701f, 120f, 2000f );
+				// Convert Frostbite lumens (~1500 lm typical fixture) into calibrated s&box light strength
+				float intensity = Math.Clamp( MathF.Sqrt( rawIntensity / 1500f ) * 0.85f, 0.18f, 2.8f );
+				var forward = (tf.Rotation.Forward).Normal;
+				float coneInner = Math.Clamp( obj.GetFloat( "ConeInnerAngle", 25f ), 5f, 80f );
+				float coneOuter = Math.Clamp( obj.GetFloat( "ConeOuterAngle", 48f ), coneInner + 5f, 85f );
+
+				result.Lights.Add( new LevelLightData( tf.Position, forward, col, radius, intensity, isSpot, coneInner, coneOuter ) );
+			}
+		}
 	}
 
 	static Matrix4x4 ReadClassicLinearTransform( EbxObject obj )
