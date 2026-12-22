@@ -37,6 +37,7 @@ internal sealed class ResolvedMaterialData
 	public bool UseFresnelGlass;
 	public bool IsFoliage;
 	public bool IsTerrainBlend;
+	public bool IsInvisible;
 	public Vector2 UvScale = Vector2.One;
 }
 
@@ -181,6 +182,11 @@ internal sealed class MaterialResolver
 		Vector3? EmissiveTint,
 		Vector2? UvScale );
 
+	readonly record struct ClassicPreset(
+		string Name,
+		List<(string ParamName, Guid TexGuid)> TexParams,
+		List<(string ParamName, Vector4 Value)> VecParams );
+
 	readonly FrostbiteData data;
 	readonly string mountIdent;
 	readonly bool isBf6;
@@ -193,9 +199,11 @@ internal sealed class MaterialResolver
 	readonly Dictionary<ulong, int> globalKeyToDepotIdx = [];
 	readonly Dictionary<string, ResolvedMaterialData> classicMatCache = new( StringComparer.OrdinalIgnoreCase );
 	readonly Dictionary<Guid, List<List<(string ParamName, Guid TexGuid)>>> classicMvdByMesh = [];
+	readonly Dictionary<Guid, ClassicPreset> classicPresetsByGuid = [];
 	bool builtEbxGuidIndex;
 	bool builtGlobalDepotIndex;
 	bool builtClassicMvdIndex;
+	bool builtClassicPresetIndex;
 	string levelTerrainAlbedo;
 	string levelTerrainNormal;
 
@@ -501,6 +509,138 @@ internal sealed class MaterialResolver
 		catch { }
 	}
 
+	void EnsureClassicPresetIndex()
+	{
+		if ( builtClassicPresetIndex ) return;
+		builtClassicPresetIndex = true;
+		if ( !data.Layout.HasClassicCatalogs ) return;
+
+		var cacheKey = $"frostbite:{mountIdent}:presets:v1:head={data.Layout.Head}";
+		try
+		{
+			if ( FileSystem.Cache.TryGet( cacheKey, out var cachedBytes ) && cachedBytes.Length >= 4 )
+			{
+				using var ms = new MemoryStream( cachedBytes, writable: false );
+				using var reader = new BinaryReader( ms, Encoding.UTF8 );
+				int count = reader.ReadInt32();
+				if ( count > 0 )
+				{
+					classicPresetsByGuid.EnsureCapacity( count );
+					for ( int i = 0; i < count; i++ )
+					{
+						var g = new Guid( reader.ReadBytes( 16 ) );
+						var name = reader.ReadString();
+						int tc = reader.ReadInt32();
+						var tps = new List<(string, Guid)>( tc );
+						for ( int t = 0; t < tc; t++ )
+						{
+							var pn = reader.ReadString();
+							var tg = new Guid( reader.ReadBytes( 16 ) );
+							tps.Add( (pn, tg) );
+						}
+						int vc = reader.ReadInt32();
+						var vps = new List<(string, Vector4)>( vc );
+						for ( int v = 0; v < vc; v++ )
+						{
+							var pn = reader.ReadString();
+							float x = reader.ReadSingle(), y = reader.ReadSingle(), z = reader.ReadSingle(), w = reader.ReadSingle();
+							vps.Add( (pn, new Vector4( x, y, z, w )) );
+						}
+						classicPresetsByGuid[g] = new ClassicPreset( name, tps, vps );
+					}
+					return;
+				}
+			}
+		}
+		catch { }
+
+		foreach ( var ebx in data.AllEbx() )
+		{
+			var n = ebx.Name;
+			if ( n.StartsWith( "levels/", StringComparison.OrdinalIgnoreCase ) ||
+				n.StartsWith( "sound/", StringComparison.OrdinalIgnoreCase ) ||
+				n.StartsWith( "audio/", StringComparison.OrdinalIgnoreCase ) ||
+				n.StartsWith( "animations/", StringComparison.OrdinalIgnoreCase ) ||
+				n.StartsWith( "ui/", StringComparison.OrdinalIgnoreCase ) ||
+				n.StartsWith( "movies/", StringComparison.OrdinalIgnoreCase ) )
+				continue;
+
+			// Skip meshes and textures (they share names with Resource entries)
+			if ( data.FindResource( n ) is not null ) continue;
+
+			var nl = n.ToLowerInvariant();
+			if ( !(nl.Contains( "shader" ) || nl.Contains( "preset" ) || nl.Contains( "/sp_" ) || nl.Contains( "/ssp_" ) ||
+				nl.Contains( "/ss_" ) || nl.Contains( "invisible" ) || nl.Contains( "dummy" ) || nl.Contains( "whitebox" ) ||
+				nl.Contains( "plastic" ) || nl.Contains( "glass" ) || nl.Contains( "metal" ) || nl.Contains( "decal" ) ||
+				nl.Contains( "material" ) || nl.Contains( "emissive" )) )
+				continue;
+
+			try
+			{
+				var doc = EbxDocument.Read( data.ReadAsset( ebx ) );
+				if ( doc.FileGuid == Guid.Empty || doc.Root is null ) continue;
+				var rootType = doc.Root.TypeName ?? "";
+				if ( rootType != "SurfaceShaderPreset" && rootType != "ShaderGraph" ) continue;
+
+				var tps = new List<(string, Guid)>();
+				var vps = new List<(string, Vector4)>();
+
+				if ( rootType == "SurfaceShaderPreset" && doc.Root.Object?.GetObject( "ShaderPreset" ) is { } sp )
+				{
+					if ( sp.GetArray( "TextureParameters" ) is { } texParams )
+					{
+						foreach ( var tpObj in texParams.OfType<EbxObject>() )
+						{
+							var pn = tpObj.GetString( "ParameterName" ) ?? "";
+							var valPtr = tpObj.GetPointer( "Value" );
+							if ( valPtr is not { IsExternal: true } ext ) continue;
+							if ( doc.ResolveImport( ext ) is { } imp && imp.FileGuid != Guid.Empty )
+								tps.Add( (pn, imp.FileGuid) );
+						}
+					}
+					if ( sp.GetArray( "VectorParameters" ) is { } vecParams )
+					{
+						foreach ( var vpObj in vecParams.OfType<EbxObject>() )
+						{
+							var pn = vpObj.GetString( "ParameterName" ) ?? "";
+							var v = vpObj.GetVec4( "Value" );
+							vps.Add( (pn, v) );
+						}
+					}
+				}
+
+				classicPresetsByGuid[doc.FileGuid] = new ClassicPreset( n, tps, vps );
+			}
+			catch { }
+		}
+
+		try
+		{
+			using var ms = new MemoryStream( classicPresetsByGuid.Count * 96 );
+			using var writer = new BinaryWriter( ms, Encoding.UTF8 );
+			writer.Write( classicPresetsByGuid.Count );
+			foreach ( var (g, p) in classicPresetsByGuid )
+			{
+				writer.Write( g.ToByteArray() );
+				writer.Write( p.Name ?? "" );
+				writer.Write( p.TexParams.Count );
+				foreach ( var (pn, tg) in p.TexParams )
+				{
+					writer.Write( pn );
+					writer.Write( tg.ToByteArray() );
+				}
+				writer.Write( p.VecParams.Count );
+				foreach ( var (pn, v) in p.VecParams )
+				{
+					writer.Write( pn );
+					writer.Write( v.x ); writer.Write( v.y ); writer.Write( v.z ); writer.Write( v.w );
+				}
+			}
+			FileSystem.Cache.Set( cacheKey, ms.ToArray() );
+		}
+		catch { }
+	}
+
 	public ResolvedMaterialData Resolve( NativeAsset meshResource, ulong materialKey, string sectionName, EbxDocument meshEbx = null, int materialIndex = -1 )
 	{
 		if ( materialKey != 0 && materialCache.TryGetValue( materialKey, out var cached ) )
@@ -718,7 +858,7 @@ internal sealed class MaterialResolver
 		bool isNormalOnlyDecal = resolved.AlbedoTexture is null && resolved.NormalTexture is not null &&
 			(resolved.NormalTexture.Contains( "/decal/", StringComparison.OrdinalIgnoreCase ) ||
 			 matLower.Contains( "decaltrim" ) || matLower.Contains( "trim_edges" ));
-		bool isGlass = !isWater && !isEyeWet && !isNormalOnlyDecal &&
+		bool isGlass = !isWater && !isEyeWet && !isNormalOnlyDecal && !matLower.Contains( "opaque" ) &&
 			(matLower.Contains( "glass" ) || matLower.Contains( "transparent" ) || matLower.Contains( "windshield" ) ||
 			 matLower.Contains( "windowpane" ) || matLower.Contains( "canopy" ) || matLower.Contains( "visor" ));
 
@@ -786,6 +926,17 @@ internal sealed class MaterialResolver
 		{
 			resolved.MainColor = new Color( 0.14f, 0.14f, 0.15f, 1.0f );
 			resolved.Roughness = matLower.Contains( "plastic" ) ? 0.42f : 0.78f;
+		}
+		else if ( resolved.AlbedoTexture is null && resolved.MainColor == Color.White &&
+			(matLower.Contains( "white" ) && !matLower.Contains( "black" )) )
+		{
+			resolved.MainColor = new Color( 0.92f, 0.93f, 0.94f, 1.0f );
+			resolved.Roughness = 0.28f;
+		}
+		else if ( resolved.AlbedoTexture is null && resolved.MainColor == Color.White && matLower.Contains( "black" ) )
+		{
+			resolved.MainColor = new Color( 0.06f, 0.06f, 0.07f, 1.0f );
+			resolved.Roughness = 0.28f;
 		}
 		else if ( resolved.AlbedoTexture is null && resolved.MainColor == Color.White )
 		{
@@ -873,6 +1024,7 @@ internal sealed class MaterialResolver
 		var root = meshEbx.Root?.Object;
 		var materials = root?.GetArray( "Materials" );
 		EbxObject matchedShader = null;
+		ClassicPreset? matchedPreset = null;
 		if ( materials is not null && materials.Count > 0 )
 		{
 			int targetIdx = materialIndex >= 0 && materialIndex < materials.Count ? materialIndex : -1;
@@ -908,6 +1060,29 @@ internal sealed class MaterialResolver
 							classicBindings.Add( (paramName, texName) );
 					}
 				}
+
+				// 2b. Inherit SurfaceShaderPreset / ShaderGraph reference (e.g. anc_white_plastic, anc_black_plastic, ss_invisible_01)
+				if ( data.Layout.HasClassicCatalogs && shader.GetPointer( "Shader" ) is { IsExternal: true } shExt &&
+					meshEbx.ResolveImport( shExt ) is { } shImp )
+				{
+					EnsureClassicPresetIndex();
+					if ( classicPresetsByGuid.TryGetValue( shImp.FileGuid, out var preset ) )
+					{
+						matchedPreset = preset;
+						var sn = (preset.Name ?? "").ToLowerInvariant();
+						if ( sn.Contains( "invisible" ) || sn.Contains( "rvodummy" ) || sn.Contains( "whitebox" ) ||
+							sn.Contains( "occluder" ) || sn.Contains( "editor_material" ) )
+						{
+							resolved.IsInvisible = true;
+							return;
+						}
+						foreach ( var (pName, texGuid) in preset.TexParams )
+						{
+							if ( guidToEbxName.TryGetValue( texGuid, out var texName ) )
+								classicBindings.Add( (pName, texName) );
+						}
+					}
+				}
 				if ( targetIdx >= 0 ) break;
 			}
 		}
@@ -934,6 +1109,7 @@ internal sealed class MaterialResolver
 					fn.EndsWith( "_ex" ) || fn.EndsWith( "_m" ) )
 					continue;
 
+				if ( IsPlaceholderTex( texName ) ) continue;
 				var role = ClassifyTextureRole( texName, paramName );
 				if ( role == FrostbiteTextureRole.Ignore ) continue;
 
@@ -980,34 +1156,87 @@ internal sealed class MaterialResolver
 			usedLayer01Albedo = bestAlbIsLayer01;
 		}
 
-		// Apply VectorParameters (DiffuseColor / EmissiveColor / Tiling — never scale unique baked Diffuse_AO by Material01Tiling!)
+		// Apply VectorParameters (Preset defaults first, then mesh overrides)
+		var allVecParams = new List<(string Name, Vector4 Value)>();
+		if ( matchedPreset is { VecParams.Count: > 0 } mp )
+		{
+			foreach ( var (pn, v) in mp.VecParams )
+				allVecParams.Add( ((pn ?? "").ToLowerInvariant(), v) );
+		}
 		if ( matchedShader?.GetArray( "VectorParameters" ) is { } vecParams )
 		{
 			foreach ( var vpObj in vecParams.OfType<EbxObject>() )
 			{
 				var pn = (vpObj.GetString( "ParameterName" ) ?? "").ToLowerInvariant();
-				var v = vpObj.GetVec4( "Value" );
-				if ( !float.IsFinite( v.x ) || !float.IsFinite( v.y ) || !float.IsFinite( v.z ) ) continue;
+				allVecParams.Add( (pn, vpObj.GetVec4( "Value" )) );
+			}
+		}
 
-				if ( (pn == "diffusecolor" || pn == "color" || pn == "albedocolor" || pn == "tintcolor" ||
-					(usedLayer01Albedo && pn == "material01diffusecolor")) &&
-					v.x >= 0f && v.y >= 0f && v.z >= 0f && v.x <= 2f && v.y <= 2f && v.z <= 2f &&
-					MathF.Max( v.x, MathF.Max( v.y, v.z ) ) > 0.02f )
+		foreach ( var (pn, v) in allVecParams )
+		{
+			if ( !float.IsFinite( v.x ) || !float.IsFinite( v.y ) || !float.IsFinite( v.z ) ) continue;
+
+			if ( (pn == "diffusecolor" || pn == "color" || pn == "albedocolor" || pn == "tintcolor" || pn == "basecolor" ||
+				(usedLayer01Albedo && pn == "material01diffusecolor")) &&
+				v.x >= 0f && v.y >= 0f && v.z >= 0f && v.x <= 2f && v.y <= 2f && v.z <= 2f )
+			{
+				if ( resolved.AlbedoTexture is not null )
 				{
-					if ( resolved.AlbedoTexture is not null )
+					if ( MathF.Max( v.x, MathF.Max( v.y, v.z ) ) > 0.02f )
 						resolved.TintColor = new Vector3( Math.Clamp( v.x, 0.05f, 1.5f ), Math.Clamp( v.y, 0.05f, 1.5f ), Math.Clamp( v.z, 0.05f, 1.5f ) );
-					else
-						resolved.MainColor = new Color( Math.Clamp( v.x, 0.04f, 1f ), Math.Clamp( v.y, 0.04f, 1f ), Math.Clamp( v.z, 0.04f, 1f ), 1f );
 				}
-				else if ( (pn == "emissivecolor" || pn == "emissioncolor") && MathF.Max( v.x, MathF.Max( v.y, v.z ) ) > 0.05f )
+				else
 				{
-					resolved.EmissiveColor = new Vector3( Math.Clamp( v.x, 0f, 3f ), Math.Clamp( v.y, 0f, 3f ), Math.Clamp( v.z, 0f, 3f ) );
+					resolved.MainColor = new Color( Math.Clamp( v.x, 0.025f, 0.98f ), Math.Clamp( v.y, 0.025f, 0.98f ), Math.Clamp( v.z, 0.025f, 0.98f ), 1f );
 				}
-				else if ( (pn == "tiling" || pn == "uvscale" || (usedLayer01Albedo && pn == "material01tiling")) &&
-					v.x >= 0.1f && v.x <= 32f && v.y >= 0.1f && v.y <= 32f )
-				{
-					resolved.UvScale = new Vector2( v.x, v.y );
-				}
+			}
+			else if ( (pn == "emissivecolor" || pn == "emissioncolor") && MathF.Max( v.x, MathF.Max( v.y, v.z ) ) > 0.05f )
+			{
+				resolved.EmissiveColor = new Vector3( Math.Clamp( v.x, 0f, 3f ), Math.Clamp( v.y, 0f, 3f ), Math.Clamp( v.z, 0f, 3f ) );
+			}
+			else if ( pn == "smoothness" && v.x >= 0f && v.x <= 1f )
+			{
+				resolved.Roughness = Math.Clamp( 1f - v.x, 0.05f, 0.96f );
+			}
+			else if ( pn == "roughness" && v.x >= 0f && v.x <= 1f )
+			{
+				resolved.Roughness = Math.Clamp( v.x, 0.05f, 0.96f );
+			}
+			else if ( (pn == "metalness" || pn == "metallic") && v.x >= 0f && v.x <= 1f )
+			{
+				resolved.Metalness = Math.Clamp( v.x, 0f, 1f );
+			}
+			else if ( (pn == "tiling" || pn == "uvscale" || (usedLayer01Albedo && pn == "material01tiling")) &&
+				v.x >= 0.1f && v.x <= 32f && v.y >= 0.1f && v.y <= 32f )
+			{
+				resolved.UvScale = new Vector2( v.x, v.y );
+			}
+		}
+
+		// Classic shader-name fallbacks for untextured deferred decals, glass, plastic, and emissive fixtures
+		if ( matchedPreset is { Name: { Length: > 0 } presetName } )
+		{
+			var sn = presetName.ToLowerInvariant();
+			if ( sn.Contains( "decal" ) && resolved.AlbedoTexture is null && resolved.OpacityTexture is null )
+			{
+				resolved.IsInvisible = true;
+			}
+			else if ( sn.Contains( "glass" ) && !sn.Contains( "opaque" ) && !sn.Contains( "edge" ) )
+			{
+				resolved.Translucent = true;
+				resolved.UseFresnelGlass = true;
+				if ( sn.Contains( "dark_glass" ) && resolved.AlbedoTexture is null )
+					resolved.MainColor = new Color( 0.14f, 0.19f, 0.24f, 0.55f );
+			}
+			else if ( sn.Contains( "emissive" ) && resolved.EmissiveColor == Vector3.Zero &&
+				resolved.AlbedoTexture is null && resolved.EmissiveTexture is null )
+			{
+				resolved.EmissiveColor = new Vector3( 0.85f, 0.90f, 0.95f );
+			}
+			else if ( resolved.AlbedoTexture is null && resolved.MainColor == Color.White )
+			{
+				if ( sn.Contains( "white_plastic" ) ) { resolved.MainColor = new Color( 0.92f, 0.93f, 0.94f, 1f ); resolved.Roughness = 0.22f; }
+				else if ( sn.Contains( "black_plastic" ) ) { resolved.MainColor = new Color( 0.05f, 0.05f, 0.06f, 1f ); resolved.Roughness = 0.22f; }
 			}
 		}
 	}

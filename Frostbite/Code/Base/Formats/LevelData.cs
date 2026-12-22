@@ -364,7 +364,15 @@ internal sealed class LevelCrawler
 			bpName.Contains( "/backdrop" ) || bpName.Contains( "_backdrop" ) ||
 			bpName.Contains( "/bd_" ) || bpName.Contains( "_bd_" ) || bpName.Contains( "_oob" ) ||
 			bpName.Contains( "smokeplume" ) || bpName.Contains( "ob_fx_" ) || bpName.Contains( "ambwar" ) ||
-			bpName.Contains( "skydome" ) || bpName.Contains( "cloudplane" ) || bpName.Contains( "fogvolume" );
+			bpName.Contains( "skydome" ) || bpName.Contains( "cloudplane" ) || bpName.Contains( "fogvolume" ) ||
+			bpName.Contains( "releaseclouds" ) || bpName.Contains( "fx_cityfog" ) || bpName.Contains( "cityfog" ) ||
+			bpName.Contains( "godray" ) || bpName.Contains( "lightshaft" ) || bpName.Contains( "lensflare" ) ||
+			bpName.Contains( "backdropsemissive" ) || bpName.Contains( "cloudcard" ) || bpName.Contains( "skycard" ) ||
+			bpName.Contains( "soundshapes" ) || bpName.StartsWith( "gameplay/rvo/" ) || bpName.StartsWith( "gameplay/logic/" ) ||
+			bpName.Contains( "colordecal" ) || bpName.Contains( "surgedecal" ) ||
+			bpName.Contains( "decal_waterpuddle" ) || bpName.Contains( "decal_dirt" ) ||
+			bpName.Contains( "decal_leak" ) || bpName.Contains( "decal_leaves" ) ||
+			bpName.Contains( "ground_lights" ) || bpName.Contains( "_collider" );
 	}
 
 	string ResolveBlueprintToMesh( string bpName )
@@ -447,9 +455,9 @@ internal sealed class LevelCrawler
 		}
 
 		// Lazily decode Havok StaticModelGroup transforms (staticmodelgroup_physics_win32) if referenced by GroupHavokAsset
-		Matrix4x4[] havokTransforms = null;
+		Matrix4x4?[] havokTransforms = null;
 		bool loadedHavok = false;
-		Matrix4x4[] GetHavokTransforms()
+		Matrix4x4?[] GetHavokTransforms()
 		{
 			if ( loadedHavok ) return havokTransforms;
 			loadedHavok = true;
@@ -538,8 +546,7 @@ internal sealed class LevelCrawler
 								int step = Math.Max( 1, (int)mObj.GetInt( "PhysicsPartCountPerInstance", 1 ) );
 								for ( int idx = first, taken = 0; idx <= last && idx < hkTfs.Length && taken < instCount; idx += step, taken++ )
 								{
-									if ( idx < 0 ) continue;
-									var local = hkTfs[idx];
+									if ( idx < 0 || hkTfs[idx] is not { } local ) continue;
 									var world = parentMatrix == Matrix4x4.Identity ? local : local * parentMatrix;
 									result.Placements.Add( new LevelMeshPlacement( meshName, world ) );
 								}
@@ -597,63 +604,123 @@ internal sealed class LevelCrawler
 
 	/// <summary>
 	/// Extracts world transforms from Classic Frostbite 3 GroupHavokAsset (staticmodelgroup_physics_win32)
-	/// hkpStaticCompoundShape::m_instances array (stride 0x80: right4, up4, forward4, trans4, scale4).
+	/// hkpStaticCompoundShape::m_instances arrays (stride 0x80: right4, up4, forward4, trans4, scale4, partIndex u16 @+0x54).
+	/// Supports both single-shape and multi-shape large city blocks where instanceCount &lt;= partCount.
 	/// </summary>
-	static Matrix4x4[] ReadClassicHavokTransforms( byte[] bytes )
+	static Matrix4x4?[] ReadClassicHavokTransforms( byte[] bytes )
 	{
 		if ( bytes is null || bytes.Length < 0x100 ) return null;
 		uint partCount = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.AsSpan( 0, 4 ) );
 		if ( partCount == 0 || partCount > 65536 ) return null;
 
-		uint expectedFlags = 0x80000000u | partCount;
-		int matOff = -1;
-		int scanLimit = Math.Min( bytes.Length - 8, 0x40000 );
-		for ( int p = 0x50; p < scanLimit; p += 4 )
+		var span = bytes.AsSpan();
+
+		// Find the first and second Havok packfile headers (0x57E0E057 = "W\xe0\xe0W"):
+		// Packfile 0 holds the collision hkpStaticCompoundShape(s); packfile 1 duplicates for raycast.
+		int hkStart = -1;
+		int hkEnd = bytes.Length;
+		for ( int p = 0x50; p + 8 <= bytes.Length; p += 4 )
 		{
-			if ( System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.AsSpan( p, 4 ) ) == partCount &&
-				System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( bytes.AsSpan( p + 4, 4 ) ) == expectedFlags )
+			if ( System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( span.Slice( p, 4 ) ) == 0x57E0E057u )
 			{
-				int cand = p + 0x4C;
-				if ( cand + (long)partCount * 0x80 <= bytes.Length )
-				{
-					matOff = cand;
-					break;
-				}
+				if ( hkStart < 0 ) hkStart = p;
+				else { hkEnd = p; break; }
 			}
 		}
-		if ( matOff < 0 ) return null;
+		if ( hkStart < 0 ) hkStart = 0x50;
 
-		var transforms = new Matrix4x4[partCount];
-		var span = bytes.AsSpan();
-		for ( int i = 0; i < (int)partCount; i++ )
+		static bool LooksLikeInstance( ReadOnlySpan<byte> s, int o, uint maxParts )
 		{
-			int o = matOff + i * 0x80;
-			var right = new Vector3(
-				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o, 4 ) ),
-				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 4, 4 ) ),
-				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 8, 4 ) ) );
-			var up = new Vector3(
-				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 16, 4 ) ),
-				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 20, 4 ) ),
-				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 24, 4 ) ) );
-			var forward = new Vector3(
-				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 32, 4 ) ),
-				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 36, 4 ) ),
-				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 40, 4 ) ) );
-			var trans = new Vector3(
-				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 48, 4 ) ),
-				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 52, 4 ) ),
-				System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 56, 4 ) ) );
-			float sx = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 64, 4 ) );
-			float sy = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 68, 4 ) );
-			float sz = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 72, 4 ) );
-			if ( float.IsFinite( sx ) && MathF.Abs( sx ) > 0.001f && MathF.Abs( sx ) < 1000f ) right *= sx;
-			if ( float.IsFinite( sy ) && MathF.Abs( sy ) > 0.001f && MathF.Abs( sy ) < 1000f ) up *= sy;
-			if ( float.IsFinite( sz ) && MathF.Abs( sz ) > 0.001f && MathF.Abs( sz ) < 1000f ) forward *= sz;
+			if ( o + 0x58 > s.Length ) return false;
+			ushort tagHi = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian( s.Slice( o + 0x56, 2 ) );
+			ushort partIdx = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian( s.Slice( o + 0x54, 2 ) );
+			if ( tagHi != 0xFFFF || partIdx >= maxParts ) return false;
 
-			transforms[i] = Space.FromLinearTransform( right, up, forward, trans );
+			float r0x = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( s.Slice( o, 4 ) );
+			float r0y = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( s.Slice( o + 4, 4 ) );
+			float r0z = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( s.Slice( o + 8, 4 ) );
+			float r1x = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( s.Slice( o + 16, 4 ) );
+			float r1y = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( s.Slice( o + 20, 4 ) );
+			float r1z = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( s.Slice( o + 24, 4 ) );
+			float r2x = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( s.Slice( o + 32, 4 ) );
+			float r2y = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( s.Slice( o + 36, 4 ) );
+			float r2z = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( s.Slice( o + 40, 4 ) );
+			float tx = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( s.Slice( o + 48, 4 ) );
+			float ty = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( s.Slice( o + 52, 4 ) );
+			float tz = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( s.Slice( o + 56, 4 ) );
+
+			if ( !float.IsFinite( tx ) || !float.IsFinite( ty ) || !float.IsFinite( tz ) ||
+				MathF.Abs( tx ) > 100_000f || MathF.Abs( ty ) > 100_000f || MathF.Abs( tz ) > 100_000f )
+				return false;
+
+			float l0 = r0x * r0x + r0y * r0y + r0z * r0z;
+			float l1 = r1x * r1x + r1y * r1y + r1z * r1z;
+			float l2 = r2x * r2x + r2y * r2y + r2z * r2z;
+			if ( !float.IsFinite( l0 ) || !float.IsFinite( l1 ) || !float.IsFinite( l2 ) ||
+				l0 < 0.85f || l0 > 1.15f || l1 < 0.85f || l1 > 1.15f || l2 < 0.85f || l2 > 1.15f )
+				return false;
+
+			float dot01 = MathF.Abs( r0x * r1x + r0y * r1y + r0z * r1z );
+			float dot02 = MathF.Abs( r0x * r2x + r0y * r2y + r0z * r2z );
+			return dot01 < 0.08f && dot02 < 0.08f;
 		}
-		return transforms;
+
+		var transforms = new Matrix4x4?[partCount];
+		int filled = 0;
+
+		for ( int p = hkStart; p + 8 <= hkEnd; p += 4 )
+		{
+			uint cnt = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( span.Slice( p, 4 ) );
+			if ( cnt == 0 || cnt > partCount ) continue;
+			uint flags = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian( span.Slice( p + 4, 4 ) );
+			if ( flags != (0x80000000u | cnt) ) continue;
+
+			int matOff = p + 0x4C;
+			if ( matOff + (long)cnt * 0x80 > hkEnd ) continue;
+			if ( !LooksLikeInstance( span, matOff, partCount ) ) continue;
+			if ( cnt > 1 && !LooksLikeInstance( span, matOff + 0x80, partCount ) ) continue;
+			if ( cnt > 2 && !LooksLikeInstance( span, matOff + ((int)cnt - 1) * 0x80, partCount ) ) continue;
+
+			for ( int i = 0; i < (int)cnt; i++ )
+			{
+				int o = matOff + i * 0x80;
+				if ( !LooksLikeInstance( span, o, partCount ) ) continue;
+				ushort partIdx = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian( span.Slice( o + 0x54, 2 ) );
+				if ( transforms[partIdx].HasValue ) continue;
+
+				var right = new Vector3(
+					System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o, 4 ) ),
+					System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 4, 4 ) ),
+					System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 8, 4 ) ) );
+				var up = new Vector3(
+					System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 16, 4 ) ),
+					System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 20, 4 ) ),
+					System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 24, 4 ) ) );
+				var forward = new Vector3(
+					System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 32, 4 ) ),
+					System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 36, 4 ) ),
+					System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 40, 4 ) ) );
+				var trans = new Vector3(
+					System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 48, 4 ) ),
+					System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 52, 4 ) ),
+					System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 56, 4 ) ) );
+				float sx = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 64, 4 ) );
+				float sy = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 68, 4 ) );
+				float sz = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian( span.Slice( o + 72, 4 ) );
+				if ( float.IsFinite( sx ) && MathF.Abs( sx ) > 0.001f && MathF.Abs( sx ) < 1000f ) right *= sx;
+				if ( float.IsFinite( sy ) && MathF.Abs( sy ) > 0.001f && MathF.Abs( sy ) < 1000f ) up *= sy;
+				if ( float.IsFinite( sz ) && MathF.Abs( sz ) > 0.001f && MathF.Abs( sz ) < 1000f ) forward *= sz;
+
+				transforms[partIdx] = Space.FromLinearTransform( right, up, forward, trans );
+				filled++;
+			}
+
+			// Jump past the instance array we just consumed
+			p = matOff + (int)cnt * 0x80 - 4;
+			if ( filled >= partCount ) break;
+		}
+
+		return filled > 0 ? transforms : null;
 	}
 
 	static Matrix4x4 ReadClassicLinearTransform( EbxObject obj )

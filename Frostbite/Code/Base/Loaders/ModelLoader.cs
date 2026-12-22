@@ -83,6 +83,7 @@ internal sealed class ModelLoader( NativeAsset meshResource, NativeAsset meshEbx
 			if ( section.DepthOnly || section.ShadowOnly || section.Indices.Length < 3 ) continue;
 
 			var matData = Host.Materials.Resolve( meshResource, section.MaterialKey, section.Name, ebxDoc, section.MaterialIndex );
+			if ( matData.IsInvisible ) continue;
 			var material = Host.GetOrCreateMaterial( matData );
 
 			var mesh = new Mesh( material );

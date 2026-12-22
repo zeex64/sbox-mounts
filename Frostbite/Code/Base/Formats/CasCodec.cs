@@ -89,109 +89,107 @@ internal static class CasCodec
 	/// <summary>Applies a classic Frostbite 3 CAS delta patch stream onto a decoded base asset buffer.</summary>
 	public static byte[] ApplyDelta( ReadOnlySpan<byte> baseEncoded, ReadOnlySpan<byte> deltaEncoded )
 	{
-		var output = new MemoryStream( baseEncoded.Length );
-		int bp = 0;
-		int dp = 0;
-
-		static byte[] DecodeSingleBlock( ReadOnlySpan<byte> src, ref int pos )
+		try
 		{
-			if ( pos + 8 > src.Length ) return [];
-			uint decHdr = BinaryPrimitives.ReadUInt32BigEndian( src.Slice( pos, 4 ) );
-			ushort cf = BinaryPrimitives.ReadUInt16LittleEndian( src.Slice( pos + 4, 2 ) );
-			int enc = BinaryPrimitives.ReadUInt16BigEndian( src.Slice( pos + 6, 2 ) );
-			enc += ((cf >> 8) & 0x0F) << 16;
-			int total = 8 + enc;
-			if ( pos + total > src.Length ) { pos = src.Length; return []; }
-			var slice = src.Slice( pos, total );
-			pos += total;
-			return Decode( slice, (int)(decHdr & 0x00FFFFFFu) );
-		}
+			var output = new MemoryStream( baseEncoded.Length );
+			int bp = 0;
+			int dp = 0;
 
-		while ( dp + 4 <= deltaEncoded.Length )
-		{
-			uint header = BinaryPrimitives.ReadUInt32BigEndian( deltaEncoded.Slice( dp, 4 ) );
-			int type = (int)(header >> 28);
-			int a = (int)((header >> 14) & 0x3FFFu);
-			int b = (int)(header & 0x3FFFu);
-			dp += 4;
+			static byte[] DecodeSingleBlock( ReadOnlySpan<byte> src, ref int pos )
+			{
+				if ( pos + 8 > src.Length ) return [];
+				uint decHdr = BinaryPrimitives.ReadUInt32BigEndian( src.Slice( pos, 4 ) );
+				ushort cf = BinaryPrimitives.ReadUInt16LittleEndian( src.Slice( pos + 4, 2 ) );
+				int enc = BinaryPrimitives.ReadUInt16BigEndian( src.Slice( pos + 6, 2 ) );
+				enc += ((cf >> 8) & 0x0F) << 16;
+				int total = 8 + enc;
+				if ( pos + total > src.Length ) { pos = src.Length; return []; }
+				var slice = src.Slice( pos, total );
+				pos += total;
+				return Decode( slice, (int)(decHdr & 0x00FFFFFFu) );
+			}
 
-			if ( type == 0 )
+			while ( dp + 4 <= deltaEncoded.Length )
 			{
-				// Copy 'a' full blocks from base, then skip 'b' blocks from base
-				for ( int i = 0; i < a; i++ )
+				ushort typeRaw = BinaryPrimitives.ReadUInt16BigEndian( deltaEncoded.Slice( dp, 2 ) );
+				ushort arg = BinaryPrimitives.ReadUInt16BigEndian( deltaEncoded.Slice( dp + 2, 2 ) );
+				int type = typeRaw >> 12;
+				dp += 4;
+
+				if ( type == 0 )
 				{
-					var blk = DecodeSingleBlock( baseEncoded, ref bp );
-					output.Write( blk );
+					// Copy (typeRaw & 0xFFF) or arg blocks from base, then skip blocks
+					int copyCount = (typeRaw & 0x0FFF) != 0 ? (typeRaw & 0x0FFF) : arg;
+					int skipCount = (typeRaw & 0x0FFF) != 0 ? arg : 0;
+					for ( int i = 0; i < copyCount; i++ )
+						output.Write( DecodeSingleBlock( baseEncoded, ref bp ) );
+					for ( int i = 0; i < skipCount; i++ )
+						DecodeSingleBlock( baseEncoded, ref bp );
 				}
-				for ( int i = 0; i < b; i++ )
-					DecodeSingleBlock( baseEncoded, ref bp );
-			}
-			else if ( type == 1 )
-			{
-				// Patch 1 base block with 'a' inline operations
-				var baseBlk = DecodeSingleBlock( baseEncoded, ref bp );
-				int off = 0;
-				for ( int i = 0; i < a && dp + 4 <= deltaEncoded.Length; i++ )
+				else if ( type == 1 )
 				{
-					ushort baseOff = BinaryPrimitives.ReadUInt16BigEndian( deltaEncoded.Slice( dp, 2 ) );
-					ushort delLen = BinaryPrimitives.ReadUInt16BigEndian( deltaEncoded.Slice( dp + 2, 2 ) );
-					dp += 4;
-					if ( baseOff > off && baseOff <= baseBlk.Length )
-						output.Write( baseBlk, off, baseOff - off );
-					off = Math.Min( baseBlk.Length, baseOff + delLen );
-					var ins = DecodeSingleBlock( deltaEncoded, ref dp );
-					output.Write( ins );
-				}
-				if ( off < baseBlk.Length )
-					output.Write( baseBlk, off, baseBlk.Length - off );
-			}
-			else if ( type == 2 )
-			{
-				// Patch 1 base block with single-byte/short raw inline edits
-				var baseBlk = DecodeSingleBlock( baseEncoded, ref bp );
-				int endDp = dp + a;
-				int off = 0;
-				while ( dp + 4 <= endDp && dp + 4 <= deltaEncoded.Length )
-				{
-					ushort baseOff = BinaryPrimitives.ReadUInt16BigEndian( deltaEncoded.Slice( dp, 2 ) );
-					byte delLen = deltaEncoded[dp + 2];
-					byte addLen = deltaEncoded[dp + 3];
-					dp += 4;
-					if ( baseOff > off && baseOff <= baseBlk.Length )
-						output.Write( baseBlk, off, baseOff - off );
-					off = Math.Min( baseBlk.Length, baseOff + delLen );
-					if ( dp + addLen <= deltaEncoded.Length )
+					var baseBlk = DecodeSingleBlock( baseEncoded, ref bp );
+					int off = 0;
+					for ( int i = 0; i < arg && dp + 4 <= deltaEncoded.Length; i++ )
 					{
-						output.Write( deltaEncoded.Slice( dp, addLen ) );
-						dp += addLen;
+						ushort baseOff = BinaryPrimitives.ReadUInt16BigEndian( deltaEncoded.Slice( dp, 2 ) );
+						ushort delLen = BinaryPrimitives.ReadUInt16BigEndian( deltaEncoded.Slice( dp + 2, 2 ) );
+						dp += 4;
+						if ( baseOff > off && baseOff <= baseBlk.Length )
+							output.Write( baseBlk, off, baseOff - off );
+						off = Math.Min( baseBlk.Length, baseOff + delLen );
+						output.Write( DecodeSingleBlock( deltaEncoded, ref dp ) );
 					}
+					if ( off < baseBlk.Length )
+						output.Write( baseBlk, off, baseBlk.Length - off );
 				}
-				if ( off < baseBlk.Length )
-					output.Write( baseBlk, off, baseBlk.Length - off );
-				dp = Math.Max( dp, endDp );
-			}
-			else if ( type == 3 )
-			{
-				// Insert 'a' new blocks from delta stream
-				for ( int i = 0; i < a; i++ )
+				else if ( type == 2 )
 				{
-					var blk = DecodeSingleBlock( deltaEncoded, ref dp );
-					output.Write( blk );
+					// Classic FB3 inline block edit: u16_be 0x2000, u16_be patchByteLen, u16_be newBlockSize, then edits
+					if ( dp + 2 > deltaEncoded.Length ) break;
+					dp += 2; // newBlockSize
+					var baseBlk = DecodeSingleBlock( baseEncoded, ref bp );
+					int endDp = Math.Min( deltaEncoded.Length, dp + arg );
+					int off = 0;
+					while ( dp + 4 <= endDp )
+					{
+						ushort baseOff = BinaryPrimitives.ReadUInt16BigEndian( deltaEncoded.Slice( dp, 2 ) );
+						byte delLen = deltaEncoded[dp + 2];
+						byte addLen = deltaEncoded[dp + 3];
+						dp += 4;
+						if ( baseOff > off && baseOff <= baseBlk.Length )
+							output.Write( baseBlk, off, baseOff - off );
+						off = Math.Min( baseBlk.Length, baseOff + delLen );
+						if ( dp + addLen <= endDp )
+						{
+							output.Write( deltaEncoded.Slice( dp, addLen ) );
+							dp += addLen;
+						}
+					}
+					if ( off < baseBlk.Length )
+						output.Write( baseBlk, off, baseBlk.Length - off );
+					dp = Math.Max( dp, endDp );
+				}
+				else if ( type == 3 )
+				{
+					for ( int i = 0; i < arg; i++ )
+						output.Write( DecodeSingleBlock( deltaEncoded, ref dp ) );
+				}
+				else
+				{
+					break;
 				}
 			}
-			else
-			{
-				break;
-			}
-		}
 
-		// Append any remaining base blocks
-		while ( bp + 8 <= baseEncoded.Length )
+			while ( bp + 8 <= baseEncoded.Length )
+				output.Write( DecodeSingleBlock( baseEncoded, ref bp ) );
+
+			return output.ToArray();
+		}
+		catch
 		{
-			var blk = DecodeSingleBlock( baseEncoded, ref bp );
-			output.Write( blk );
+			// Fallback to unmodified base asset if a delta instruction variant cannot be applied
+			return Decode( baseEncoded );
 		}
-
-		return output.ToArray();
 	}
 }

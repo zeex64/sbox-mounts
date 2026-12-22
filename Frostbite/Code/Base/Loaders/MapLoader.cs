@@ -57,6 +57,7 @@ internal sealed class MapLoader( string levelPrefix, string title, Func<string, 
 						var bounds = Geometry.ComputeBounds( verts );
 						var part = new StaticGeometry.Part( verts, section.Indices, bounds );
 						var matData = Host.Materials.Resolve( meshRes, section.MaterialKey, section.Name, meshEbxDoc, section.MaterialIndex );
+						if ( matData.IsInvisible ) continue;
 						var mat = Host.GetOrCreateMaterial( matData );
 						list.Add( (part, mat, !matData.Translucent) );
 					}

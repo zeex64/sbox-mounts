@@ -14,7 +14,11 @@ public sealed class Mount : GameMount
 
 	internal override void OnMountExtras( MountContext context, HashSet<string> usedPaths )
 	{
-		static bool MainCityFilter( string n ) => !n.Contains( "/vista", StringComparison.OrdinalIgnoreCase );
+		static bool MainCityFilter( string n ) =>
+			!n.Contains( "/vista", StringComparison.OrdinalIgnoreCase ) &&
+			!n.Contains( "baubledestruction", StringComparison.OrdinalIgnoreCase ) &&
+			!n.Contains( "postraid", StringComparison.OrdinalIgnoreCase ) &&
+			!n.Contains( "cityalert", StringComparison.OrdinalIgnoreCase );
 
 		// Iconic City of Glass districts, missions & full open world inside sp_maincity
 		RegisterMap( context, usedPaths, "anchor", "levels/sp/sp_maincity", "Anchor District",
@@ -28,20 +32,22 @@ public sealed class Mount : GameMount
 			spatialBounds: BBox.FromPositionAndSize( new Vector3( -11550, 560, 3000 ), new Vector3( 24000, 24000, 18000 ) ) );
 
 		RegisterMap( context, usedPaths, "benefactor", "levels/sp/sp_maincity", "Anansi Tower (Benefactor)",
-			n => n.Contains( "/benefactor", StringComparison.OrdinalIgnoreCase ) );
+			MainCityFilter,
+			defaultSpawn: new Vector3( -9500, -24314, 23200 ),
+			spatialBounds: BBox.FromPositionAndSize( new Vector3( -9500, -24314, 16000 ), new Vector3( 24000, 24000, 32000 ) ) );
 
 		RegisterMap( context, usedPaths, "theshard", "levels/sp/sp_maincity", "The Shard",
-			n => n.Contains( "/theshard", StringComparison.OrdinalIgnoreCase ) ||
-				 n.Contains( "/skycitytop", StringComparison.OrdinalIgnoreCase ) );
+			MainCityFilter,
+			defaultSpawn: new Vector3( 116000, -34520, 63900 ),
+			spatialBounds: BBox.FromPositionAndSize( new Vector3( 116000, -34520, 42000 ), new Vector3( 44000, 44000, 88000 ) ) );
 
 		RegisterMap( context, usedPaths, "trainstation", "levels/sp/sp_maincity", "Zephyr Transit Hub (Interior)",
 			n => n.Contains( "/trainstation", StringComparison.OrdinalIgnoreCase ) );
 
 		RegisterMap( context, usedPaths, "release", "levels/sp/sp_maincity", "Release & Rezoning",
-			n => n.Contains( "/release", StringComparison.OrdinalIgnoreCase ) ||
-				 n.Contains( "/backinthegame", StringComparison.OrdinalIgnoreCase ) ||
-				 n.Contains( "/rezoning", StringComparison.OrdinalIgnoreCase ) ||
-				 n.Contains( "/vivelaresistance", StringComparison.OrdinalIgnoreCase ) );
+			MainCityFilter,
+			defaultSpawn: new Vector3( -26200, 684, 2400 ),
+			spatialBounds: BBox.FromPositionAndSize( new Vector3( -26200, 684, 2400 ), new Vector3( 22000, 22000, 18000 ) ) );
 
 		RegisterMap( context, usedPaths, "city_of_glass", "levels/sp/sp_maincity", "City of Glass (Full Open World)",
 			MainCityFilter,
